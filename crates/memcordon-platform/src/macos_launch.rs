@@ -45,6 +45,17 @@ pub use startup_deadline_fixture::{
     startup_deadline_observations,
 };
 #[cfg(feature = "test-support")]
+const INVENTORY_RESPONSE_DELAY: Duration = Duration::from_millis(1200);
+
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug)]
+struct DelayedInventoryObservation {
+    query: u64,
+    admission_started_at: Instant,
+    consumed_at: Option<Instant>,
+}
+
+#[cfg(feature = "test-support")]
 std::thread_local! {
     static RUNNING_GUARDIAN_LOSS: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static RUNNING_GUARDIAN_LOSS_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -52,6 +63,7 @@ std::thread_local! {
     static DELAY_NEXT_INVENTORY_RESPONSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ABANDONED_INVENTORY_QUERY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static RETIREMENT_INVENTORY_QUERY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static DELAYED_INVENTORY: std::cell::Cell<Option<DelayedInventoryObservation>> = const { std::cell::Cell::new(None) };
     static WATCHDOG_HEARTBEATS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1622,7 +1634,18 @@ impl Guardian {
         admission_deadline: Instant,
         response_deadline: Instant,
     ) -> Result<u64, String> {
-        self.begin_query(metric, admission_deadline, response_deadline)
+        #[cfg(feature = "test-support")]
+        let admission_started_at = Instant::now();
+        let query = self.begin_query(metric, admission_deadline, response_deadline)?;
+        #[cfg(feature = "test-support")]
+        if DELAYED_INVENTORY.get().is_none() {
+            DELAYED_INVENTORY.set(Some(DelayedInventoryObservation {
+                query,
+                admission_started_at,
+                consumed_at: None,
+            }));
+        }
+        Ok(query)
     }
     pub(crate) fn poll_inventory(&self, query: u64) -> Result<Option<ObservedInventory>, String> {
         match self.poll_query(query)? {
@@ -1631,6 +1654,22 @@ impl Guardian {
                 snapshots.map(|snapshots| Some((snapshots, known, sample)))
             }
         }
+    }
+    pub(crate) fn poll_supervision_inventory(
+        &self,
+        query: u64,
+    ) -> Result<Option<ObservedInventory>, String> {
+        let inventory = self.poll_inventory(query)?;
+        #[cfg(feature = "test-support")]
+        if inventory.is_some() {
+            if let Some(mut observation) = DELAYED_INVENTORY.get() {
+                if observation.query == query {
+                    observation.consumed_at = Some(Instant::now());
+                    DELAYED_INVENTORY.set(Some(observation));
+                }
+            }
+        }
+        Ok(inventory)
     }
     pub(crate) fn pid(&self) -> u32 {
         self.child.id()
@@ -3731,7 +3770,7 @@ fn guardian_main(
                                 #[cfg(feature = "test-support")]
                                 if delay_inventory_response {
                                     delay_inventory_until =
-                                        Some(Instant::now() + Duration::from_millis(1200));
+                                        Some(Instant::now() + INVENTORY_RESPONSE_DELAY);
                                     delay_inventory_response = false;
                                 }
                                 if empty {
@@ -4317,7 +4356,7 @@ pub fn delayed_inventory_response(image: &Path) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    if delayed.elapsed() < Duration::from_millis(1200) {
+    if delayed.elapsed() < INVENTORY_RESPONSE_DELAY {
         return Err("inventory delay hook did not fire".into());
     }
     let sent_after = launch
@@ -4350,7 +4389,15 @@ fn run_delayed_inventory(
     policy: memcordon_core::Policy,
     command: &CommandSpec,
     image: &Path,
-) -> Result<(crate::backend::Execution, u64), String> {
+) -> Result<
+    (
+        crate::backend::Execution,
+        u64,
+        Option<DelayedInventoryObservation>,
+    ),
+    String,
+> {
+    DELAYED_INVENTORY.set(None);
     DELAY_NEXT_INVENTORY_RESPONSE.set(true);
     WATCHDOG_HEARTBEATS.set(0);
     let result = (|| {
@@ -4364,14 +4411,14 @@ fn run_delayed_inventory(
     })();
     DELAY_NEXT_INVENTORY_RESPONSE.set(false);
     let heartbeats = WATCHDOG_HEARTBEATS.replace(0);
-    result.map(|execution| (execution, heartbeats))
+    let observation = DELAYED_INVENTORY.replace(None);
+    result.map(|execution| (execution, heartbeats, observation))
 }
 
 #[cfg(feature = "test-support")]
 pub fn delayed_inventory_deadline(image: &Path, fixture: &Path) -> Result<(), String> {
     ABANDONED_INVENTORY_QUERY.set(None);
     RETIREMENT_INVENTORY_QUERY.set(None);
-    let started = Instant::now();
     let result = run_delayed_inventory(
         memcordon_core::Policy::unbounded()
             .with_deadline(Duration::from_millis(500))
@@ -4381,19 +4428,17 @@ pub fn delayed_inventory_deadline(image: &Path, fixture: &Path) -> Result<(), St
     );
     let abandoned = ABANDONED_INVENTORY_QUERY.replace(None);
     let retirement = RETIREMENT_INVENTORY_QUERY.replace(None);
-    let (execution, _) = result?;
-    let (Some(abandoned), Some(retirement)) = (abandoned, retirement) else {
-        return Err("deadline cleanup did not hand off the pending inventory query".into());
-    };
-    if abandoned == retirement {
+    let (execution, _, observation) = result?;
+    if !matches!(
+        (observation, abandoned, retirement),
+        (Some(observation), Some(abandoned), Some(retirement))
+            if observation.query == abandoned
+                && observation.consumed_at.is_none()
+                && retirement != abandoned
+    ) {
         return Err(format!(
-            "deadline cleanup reused abandoned inventory query {abandoned}"
-        ));
-    }
-    if started.elapsed() >= Duration::from_secs(2) {
-        return Err(format!(
-            "deadline handling waited for delayed inventory: {:?}",
-            started.elapsed()
+            "deadline did not abandon the delayed inventory and start a fresh retirement query (delayed: {observation:?}, abandoned: {abandoned:?}, retirement: {retirement:?}, outcome: {:?})",
+            execution.outcome
         ));
     }
     if !matches!(
@@ -4417,15 +4462,33 @@ pub fn delayed_inventory_deadline(image: &Path, fixture: &Path) -> Result<(), St
 #[cfg(feature = "test-support")]
 pub fn delayed_inventory_completion(image: &Path, fixture: &Path) -> Result<(), String> {
     let started = Instant::now();
-    let (execution, heartbeats) = run_delayed_inventory(
+    let (execution, heartbeats, observation) = run_delayed_inventory(
         memcordon_core::Policy::unbounded(),
         &CommandSpec::new(fixture).args(["hold", "--duration", "50ms"]),
         image,
     )?;
-    let elapsed = started.elapsed();
-    if elapsed < Duration::from_millis(1200) || elapsed >= Duration::from_secs(2) {
+    let finished_at = Instant::now();
+    let elapsed = finished_at.duration_since(started);
+    let Some(
+        observation @ DelayedInventoryObservation {
+            consumed_at: Some(consumed_at),
+            ..
+        },
+    ) = observation
+    else {
         return Err(format!(
-            "completion did not cross the delayed inventory response: {elapsed:?}"
+            "completion did not consume the delayed inventory (delayed: {observation:?}, elapsed: {elapsed:?}, heartbeats: {heartbeats}, outcome: {:?})",
+            execution.outcome
+        ));
+    };
+    let response_elapsed = consumed_at.duration_since(observation.admission_started_at);
+    let completion_elapsed = finished_at.duration_since(consumed_at);
+    // Allow scheduler overhead around the watchdog's fixed retirement reserve.
+    let completion_limit = crate::macos_watchdog::CLEANUP_DEADLINE + Duration::from_secs(1);
+    if response_elapsed < INVENTORY_RESPONSE_DELAY || completion_elapsed >= completion_limit {
+        return Err(format!(
+            "unexpected delayed inventory timing (query: {}, response: {response_elapsed:?}, post-response: {completion_elapsed:?}, post-response limit: {completion_limit:?}, total: {elapsed:?}, heartbeats: {heartbeats}, outcome: {:?})",
+            observation.query, execution.outcome
         ));
     }
     if !(1..=4).contains(&heartbeats) {

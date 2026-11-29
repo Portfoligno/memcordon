@@ -828,7 +828,7 @@ pub(crate) fn run_attempt_in(
         let mut inventory_result = None;
         let inventory_was_pending = inventory_query.is_some();
         if let Some(query) = inventory_query {
-            match guardian.poll_inventory(query) {
+            match guardian.poll_supervision_inventory(query) {
                 Ok(Some(inventory)) => {
                     inventory_query = None;
                     inventory_result = Some(Ok(inventory));
@@ -885,7 +885,7 @@ pub(crate) fn run_attempt_in(
         }
         if !inventory_was_pending {
             if let Some(query) = inventory_query {
-                match guardian.poll_inventory(query) {
+                match guardian.poll_supervision_inventory(query) {
                     Ok(Some(inventory)) => {
                         inventory_query = None;
                         inventory_result = Some(Ok(inventory));
