@@ -4869,6 +4869,20 @@ fn installed_positive_suite_and_other_callers_scope_the_original_guardian_releas
 }
 
 #[test]
+fn provider_input_experiment_waits_for_original_joint_guardian_release() {
+    use memcordon_ci::windows_consumer_readiness::{CaseKey, GuardianReleaseWaitScope};
+
+    for scenario in ["ordinary", "restricted"] {
+        let key = CaseKey {
+            family: "W-JOINT".into(),
+            scenario: scenario.into(),
+        };
+        assert!(GuardianReleaseWaitScope::ProviderInputExperiment.waits_for_original_release(&key));
+        assert!(!GuardianReleaseWaitScope::ExistingCaseSelection.waits_for_original_release(&key));
+    }
+}
+
+#[test]
 fn compiler_spawn_routes_expose_only_bound_returned_facts() {
     use memcordon_ci::windows_consumer_readiness::{
         redacted_compiler_spawn_routes as project, redacted_toolchain_failure_summary as summarize,

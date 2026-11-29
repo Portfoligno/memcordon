@@ -238,13 +238,14 @@ pub struct CaseKey {
 #[derive(Clone, Copy)]
 pub enum GuardianReleaseWaitScope {
     MandatoryPositiveSuite,
+    ProviderInputExperiment,
     ExistingCaseSelection,
 }
 
 impl GuardianReleaseWaitScope {
     pub fn waits_for_original_release(self, key: &CaseKey) -> bool {
         match self {
-            Self::MandatoryPositiveSuite => true,
+            Self::MandatoryPositiveSuite | Self::ProviderInputExperiment => true,
             Self::ExistingCaseSelection => waits_for_original_guardian_release(key),
         }
     }
@@ -14802,7 +14803,7 @@ pub(crate) mod native {
             None,
             ExecutionClocks {
                 work,
-                guardian_release_wait: super::GuardianReleaseWaitScope::ExistingCaseSelection,
+                guardian_release_wait: super::GuardianReleaseWaitScope::ProviderInputExperiment,
                 cleanup: Some(cleanup),
                 registry: Some(registry),
                 registry_lifetime: RegistryProjectionLifetime::ExperimentBorrowed,
@@ -15177,7 +15178,7 @@ pub(crate) mod native {
                             ExecutionClocks {
                                 work: deadlines.work,
                                 guardian_release_wait:
-                                    super::GuardianReleaseWaitScope::ExistingCaseSelection,
+                                    super::GuardianReleaseWaitScope::ProviderInputExperiment,
                                 matched: None,
                                 cleanup: Some(deadlines.cleanup),
                                 registry: Some(Arc::clone(&projection)),
