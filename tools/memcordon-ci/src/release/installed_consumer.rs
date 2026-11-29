@@ -603,8 +603,12 @@ pub fn retain_original_public_inputs(
             files: crate_records,
         },
     )?;
-    fs::File::open(target_directory)?.sync_all()?;
-    fs::File::open(package_directory)?.sync_all()?;
+    // Match write_json: flush directory entries on Unix after syncing the files.
+    #[cfg(unix)]
+    {
+        fs::File::open(target_directory)?.sync_all()?;
+        fs::File::open(package_directory)?.sync_all()?;
+    }
     TargetBundle::load(target_directory)?;
     super::packages::PackageBundle::load(package_directory)?;
     Ok(())
