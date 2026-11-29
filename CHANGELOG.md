@@ -12,6 +12,11 @@ All notable user-visible changes to MemCordon are documented here.
 - Current result, capabilities and plan formats use named revision 3, with
   separate native outcome, cleanup and delivery observations.
 
+### Changed
+
+- Installed Windows sealed workloads start without allocating a console and
+  allow up to two concurrent active attempts before refusing additional ones.
+
 ### Breaking changes
 
 - Administrator workload contracts, registries, approved images, grant commands,
@@ -21,11 +26,18 @@ All notable user-visible changes to MemCordon are documented here.
 ### Fixed
 
 - Failed Linux provider setup and interrupted image workloads retain cleanup
-  ownership across native retirement retries.
+  ownership across retries, close undeliverable standard input independently of
+  output failures, and report distinct setup, return and cleanup timeouts.
 - Interrupted current Linux package replacement retains the exact original
   files for recovery and refuses substituted staging or rollback objects.
-- Windows terminal exchanges and fragmented provider responses obey fixed
-  transport deadlines while retaining the observed native outcome.
+- Abandoned macOS supervision helpers are retired by the native reaper.
+- Windows terminal exchanges and provider responses obey fixed transport
+  deadlines while retaining observed outcomes and verified delivery
+  acknowledgements across rejections.
+- Windows sealed command arguments containing NUL are rejected before launch.
+- Windows sealed supervision avoids cancellation deadlocks, handles concurrent
+  attempts cleanly, recovers cleanly after abnormal worker exits, and no longer
+  misreports authority-loss kills as natural exits.
 
 ## 0.5.7-rc.19 - 2026-10-07
 
