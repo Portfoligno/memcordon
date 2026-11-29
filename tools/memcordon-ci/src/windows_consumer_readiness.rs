@@ -254,7 +254,13 @@ impl GuardianReleaseWaitScope {
 pub fn waits_for_original_guardian_release(key: &CaseKey) -> bool {
     matches!(
         (key.family.as_str(), key.scenario.as_str()),
-        ("W-IO", "empty-message") | ("C-STATUS", "deadline") | ("W-TOOLCHAIN", "restricted")
+        ("W-IO", "empty-message")
+            | ("C-STATUS", "deadline")
+            | ("W-TOOLCHAIN", "restricted")
+            | (
+                "W-CAPACITY",
+                "serial-retirement" | "bounded-concurrency" | "fresh-positive-after-recovery"
+            )
     )
 }
 
