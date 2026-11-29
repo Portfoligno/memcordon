@@ -403,6 +403,22 @@ pub fn run_with_deadline_after_output_limit(
     run_with_deadline_after_limit(command, deadline, after_spawn, Some(limit))
 }
 
+/// Spawn a command that can run alongside testkit subprocesses in this process.
+/// Custom spawn adapters should use this for the spawn itself, before observing the child.
+pub fn spawn_command(command: &mut Command) -> io::Result<std::process::Child> {
+    // On macOS, std creates the capture pipes and the fork/exec status pipe
+    // with pipe() followed by fcntl(FD_CLOEXEC). A concurrent spawn can inherit
+    // a writer in that gap and delay spawn's exec acknowledgement until the
+    // unrelated child exits. Serialize creation through the exec handshake.
+    #[cfg(target_os = "macos")]
+    static SPAWN: Mutex<()> = Mutex::new(());
+    #[cfg(target_os = "macos")]
+    let _spawn = SPAWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    command.spawn()
+}
+
 fn run_with_deadline_after_limit(
     command: &mut Command,
     deadline: Duration,
@@ -412,7 +428,7 @@ fn run_with_deadline_after_limit(
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     OuterTestBoundary::configure(command).map_err(ProcessTestError::Spawn)?;
     let started = Instant::now();
-    let child = command.spawn().map_err(ProcessTestError::Spawn)?;
+    let child = spawn_command(command).map_err(ProcessTestError::Spawn)?;
     let spawn_returned = started.elapsed();
     observe_deadline_child(
         child,
@@ -492,7 +508,7 @@ pub fn run_with_deadline_external_stop_output_limit(
         ProcessTestError::Spawn(error)
     })?;
     let started = Instant::now();
-    let child = command.spawn().map_err(|error| {
+    let child = spawn_command(command).map_err(|error| {
         notify();
         ProcessTestError::Spawn(error)
     })?;
@@ -516,6 +532,7 @@ pub fn run_with_deadline_external_stop_output_limit(
 
 /// Own the command and its native descriptor setup through exactly one spawn.
 /// The spawning adapter must return a child with the configured piped streams.
+/// Use [`spawn_command`] inside the adapter for command creation.
 pub fn run_with_deadline_owned_spawn_after_output_limit(
     mut command: Command,
     deadline: Duration,
@@ -554,6 +571,7 @@ pub fn run_until_owned_spawn_after_output_limit(
 }
 
 /// Own the exact child pipes while preserving one absolute execution cutoff.
+/// Use [`spawn_command`] inside the adapter for command creation.
 pub fn run_until_owned_spawn_with_io_output_limit(
     command: Command,
     cutoff: Instant,
@@ -609,7 +627,7 @@ pub fn run_until_owned_windows_job_output_limit(
         command,
         cutoff,
         limit,
-        |mut command| command.spawn(),
+        |mut command| spawn_command(&mut command),
         |_, _, _| Ok(()),
         ProcessControl {
             verify_job_empty: true,
@@ -661,6 +679,7 @@ fn run_until_owned_spawn_with_control(
 
 /// Snapshot access is observational only. Streams remain bounded and owned
 /// by joined readers; callback stdin is the exact sole configured child pipe.
+/// Use [`spawn_command`] inside the adapter for command creation.
 pub fn run_with_deadline_owned_spawn_with_io_output_limit(
     mut command: Command,
     deadline: Duration,

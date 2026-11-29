@@ -952,7 +952,7 @@ impl CommandSpec {
             self.available_budget()?,
             self.output_limit,
             |mut command| {
-                let child = command.spawn()?;
+                let child = memcordon_testkit::spawn_command(&mut command)?;
                 if let Err(error) = observe_creation(&child) {
                     observation_error = Some(error);
                 } else {

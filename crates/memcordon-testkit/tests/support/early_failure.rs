@@ -50,7 +50,7 @@ fn observation_precedes_callback_settlement_and_preserves_original_status() {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         OuterTestBoundary::configure(&mut command).unwrap();
         let started = Instant::now();
-        let child = command.spawn().unwrap();
+        let child = spawn_command(&mut command).unwrap();
         observe_deadline_child(
             child,
             started,

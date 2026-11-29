@@ -1,6 +1,6 @@
 use memcordon_testkit::{
     ProcessTestError, run_until_owned_spawn_with_io_controlled_output_limit,
-    run_until_owned_spawn_with_io_output_limit,
+    run_until_owned_spawn_with_io_output_limit, spawn_command,
 };
 use std::{
     io::{Read, Write},
@@ -31,7 +31,7 @@ fn absolute_owned_io_uses_the_original_pipe_and_settles_readers() {
         child("echo_input"),
         Instant::now() + Duration::from_secs(5),
         4096,
-        |mut command| command.spawn(),
+        |mut command| spawn_command(&mut command),
         |_, input, _| {
             let mut input = input.unwrap();
             input.write_all(b"exact-owned-pipe")?;
@@ -58,7 +58,7 @@ fn expired_absolute_io_never_spawns_and_cancelled_owner_settles_its_exact_helper
         4096,
         move |mut command| {
             seen.store(true, Ordering::Release);
-            command.spawn()
+            spawn_command(&mut command)
         },
         |_, _, _| Ok(()),
     );
@@ -72,7 +72,7 @@ fn expired_absolute_io_never_spawns_and_cancelled_owner_settles_its_exact_helper
         cutoff,
         4096,
         Some(cancelled),
-        |mut command| command.spawn(),
+        |mut command| spawn_command(&mut command),
         move |_, _, snapshot| {
             while Instant::now() < cutoff {
                 if snapshot

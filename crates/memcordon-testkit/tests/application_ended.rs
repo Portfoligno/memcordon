@@ -1,6 +1,6 @@
 use memcordon_testkit::{
     OutputSnapshot, OwnedCallbackOutcome, ProcessTestError,
-    run_until_owned_spawn_with_io_output_limit_outcome,
+    run_until_owned_spawn_with_io_output_limit_outcome, spawn_command,
 };
 use std::{
     io::{Read, Write},
@@ -57,7 +57,7 @@ fn application_failure_keeps_frontend_alive_through_its_terminal_barrier() {
         child("terminal_barrier"),
         cutoff,
         4096,
-        |mut command| command.spawn(),
+        |mut command| spawn_command(&mut command),
         move |_, input, snapshot| {
             if let Err(error) = ready(&snapshot, cutoff) {
                 return OwnedCallbackOutcome::Abort(error);
@@ -96,7 +96,7 @@ fn application_failure_retains_original_cutoff_and_timeout_as_secondary() {
         child("terminal_barrier"),
         cutoff,
         4096,
-        |mut command| command.spawn(),
+        |mut command| spawn_command(&mut command),
         move |_, input, snapshot| {
             if let Err(error) = ready(&snapshot, cutoff) {
                 return OwnedCallbackOutcome::Abort(error);
@@ -137,7 +137,7 @@ fn abort_and_callback_panic_retain_immediate_cleanup() {
             child("terminal_barrier"),
             cutoff,
             4096,
-            |mut command| command.spawn(),
+            |mut command| spawn_command(&mut command),
             move |_, input, snapshot| {
                 ready(&snapshot, cutoff).unwrap();
                 // Keep the original pipe held until callback completion.
@@ -167,7 +167,7 @@ fn output_overflow_remains_secondary_to_frozen_application_failure() {
         child("terminal_barrier"),
         cutoff,
         256,
-        |mut command| command.spawn(),
+        |mut command| spawn_command(&mut command),
         move |_, input, snapshot| {
             ready(&snapshot, cutoff).unwrap();
             send.send(input.unwrap()).unwrap();
