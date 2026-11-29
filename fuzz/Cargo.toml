@@ -366,7 +366,7 @@ bench = false
 
 [workspace]
 
-# Match the root workspace's cold-controller compilation policy. cargo-fuzz
-# retains its normal instrumentation and debug assertions for these targets.
+# Keep cold builds of the instrumented controller within the fuzz budget.
+# cargo-fuzz still enables coverage, sanitizers, and debug assertions.
 [profile.release.package.memcordon-ci]
-opt-level = 1
+opt-level = 0

@@ -1024,6 +1024,12 @@ fn collect_context(
     compatibility.remove("lock");
     compatibility.remove("distribution");
     compatibility.remove("native-test-arguments");
+    if purpose == "fuzz" {
+        compatibility.insert(
+            "fuzz-codegen-units".into(),
+            crate::fuzz_targets::CODEGEN_UNITS.into(),
+        );
+    }
     compatibility.insert(
         "cargo-home".into(),
         crate::download_cache::cargo_home(root)?

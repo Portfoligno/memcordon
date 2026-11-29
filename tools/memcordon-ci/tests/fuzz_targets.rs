@@ -81,6 +81,8 @@ fn typed_plans_preserve_all_targets_and_only_six_ci_dependency_requirements() {
         } else {
             assert!(plan.required_features.is_empty());
         }
+        build.extend(["--codegen-units".into(), "16".into()]);
+        run.extend(["--codegen-units".into(), "16".into()]);
         run.extend([
             "--".into(),
             "-max_total_time=30".into(),
@@ -127,7 +129,8 @@ fn required_features_are_explicit_closed_and_never_silently_omitted() {
         assert!(plan.required_features.is_empty());
         assert_eq!(
             plan.build_arguments(),
-            ["fuzz", "build", "future_ordinary"].map(std::ffi::OsString::from)
+            ["fuzz", "build", "future_ordinary", "--codegen-units", "16"]
+                .map(std::ffi::OsString::from)
         );
     }
     let plan = plans_sharded(
@@ -139,7 +142,16 @@ fn required_features_are_explicit_closed_and_never_silently_omitted() {
     assert_eq!(plan.required_features, [RequiredFeature::CiTargets]);
     assert_eq!(
         plan.build_arguments(),
-        ["fuzz", "build", "future_ci", "--features", "ci-targets"].map(std::ffi::OsString::from)
+        [
+            "fuzz",
+            "build",
+            "future_ci",
+            "--features",
+            "ci-targets",
+            "--codegen-units",
+            "16"
+        ]
+        .map(std::ffi::OsString::from)
     );
 }
 

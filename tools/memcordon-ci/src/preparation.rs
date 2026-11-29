@@ -819,6 +819,27 @@ pub fn remaining(deadline: Instant, limit: Duration) -> Result<Duration> {
     Ok(budget.min(limit))
 }
 
+pub fn pinned_cargo_available(root: &Path, toolchain: &str, deadline: Instant) -> Result<bool> {
+    // Without --install, rustup run resolves the pinned toolchain locally.
+    let output = CommandSpec::new("rustup", root, Duration::from_secs(30))
+        .args(["run", toolchain, "cargo", "--version"])
+        .bounded_until(deadline)
+        .defer_group_failure()
+        .output_quiet()?;
+    Ok(output.status.success())
+}
+
+pub fn pinned_minimal_toolchain(root: &Path, toolchain: &str, timeout: Duration) -> CommandSpec {
+    CommandSpec::new("rustup", root, timeout).args([
+        "toolchain",
+        "install",
+        toolchain,
+        "--profile",
+        "minimal",
+        "--no-self-update",
+    ])
+}
+
 #[cfg(test)]
 thread_local! {
     static FAILED_OWNER_SPAWN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -1172,13 +1193,15 @@ fn prepare_selected_until(
         _ => {}
     }
     for (index, toolchain) in selected.into_iter().enumerate() {
+        if pinned_cargo_available(root, toolchain, deadline)? {
+            continue;
+        }
         observed(
-            CommandSpec::new(
-                "rustup",
+            pinned_minimal_toolchain(
                 root,
+                toolchain,
                 remaining(deadline, Duration::from_secs(900))?,
             )
-            .args(["toolchain", "install", toolchain, "--profile", "minimal"])
             .bounded_until(deadline),
             &reports,
             &index.to_string(),

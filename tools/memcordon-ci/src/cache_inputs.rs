@@ -53,6 +53,13 @@ pub fn keys(input: &KeyInputs) -> Result<(String, String)> {
     Ok((format!("{prefix}{content}"), prefix))
 }
 
+fn fuzz_package_input(name: &str) -> bool {
+    name.starts_with("fuzz/")
+        || name.starts_with("crates/")
+        || name.starts_with("tools/memcordon-ci/")
+        || name.starts_with("tools/memcordon-windows-loader-lab/")
+}
+
 /// Package-subtree supersets deliberately include test fixtures and build scripts.
 /// Workspace tests additionally embed CI configuration and workflow text.
 pub fn local_files(root: &Path, purpose: &str) -> Result<BTreeMap<String, String>> {
@@ -75,10 +82,7 @@ pub fn local_files(root: &Path, purpose: &str) -> Result<BTreeMap<String, String
             || name == ".gitattributes"
             || name.starts_with(".cargo/")
             || if purpose.starts_with("fuzz") {
-                name.starts_with("fuzz/")
-                    || name.starts_with("crates/")
-                    || name.starts_with("tools/memcordon-ci/")
-                    || name.starts_with("ci/")
+                fuzz_package_input(name) || name.starts_with("ci/")
             } else if purpose.starts_with("miri") {
                 name.starts_with("crates/memcordon-core/")
                     || name.starts_with("crates/memcordon-testkit/")
@@ -222,9 +226,7 @@ fn validate_manifest_paths(
                     || name.starts_with("crates/memcordon-testkit/")
                     || name.starts_with("crates/memcordon-platform/")
             } else if purpose.starts_with("fuzz") {
-                name.starts_with("fuzz/")
-                    || name.starts_with("crates/")
-                    || name.starts_with("tools/memcordon-ci/")
+                fuzz_package_input(&name)
             } else {
                 name.starts_with("crates/")
                     || name.starts_with("tools/")

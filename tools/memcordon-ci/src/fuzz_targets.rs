@@ -3,6 +3,9 @@ use std::{collections::BTreeMap, ffi::OsString};
 
 use crate::{CiError, Result};
 
+// cargo-fuzz otherwise puts each release crate in one codegen unit.
+pub(crate) const CODEGEN_UNITS: &str = "16";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FuzzShard {
     First,
@@ -31,6 +34,7 @@ impl TargetPlan {
                 }
             }
         }
+        arguments.extend(["--codegen-units".into(), CODEGEN_UNITS.into()]);
         arguments
     }
     pub fn build_arguments(&self) -> Vec<OsString> {

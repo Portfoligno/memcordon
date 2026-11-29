@@ -957,6 +957,27 @@ fn fuzz(
     fuzz_phase(root, stable, nightly, shard, true, true, mode)
 }
 
+fn ensure_fuzz_toolchain(root: &Path, nightly: &str) -> Result<()> {
+    let budget = Duration::from_secs(10 * 60);
+    let deadline = Instant::now() + budget;
+    if crate::preparation::pinned_cargo_available(root, nightly, deadline)? {
+        return Ok(());
+    }
+    let install =
+        crate::preparation::pinned_minimal_toolchain(root, nightly, budget).bounded_until(deadline);
+    for attempt in 1..=2 {
+        // Only a returned exit status permits another acquisition attempt.
+        let output = install.clone().defer_group_failure().output_quiet()?;
+        match crate::command::require_successful_output("install fuzz nightly", &output) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                eprintln!("fuzz toolchain acquisition attempt {attempt} failed: {error}; retrying");
+            }
+        }
+    }
+    install.run().map(|_| ())
+}
+
 fn fuzz_phase(
     root: &Path,
     stable: &str,
@@ -989,9 +1010,7 @@ fn fuzz_phase(
     )?;
     let tools = config::tools(root)?;
     install_tool(root, stable, "cargo-fuzz", &tools.cargo_fuzz)?;
-    CommandSpec::new("rustup", root, Duration::from_secs(10 * 60))
-        .args(["toolchain", "install", nightly, "--profile", "minimal"])
-        .run()?;
+    ensure_fuzz_toolchain(root, nightly)?;
     let cargo_fuzz = crate::preparation::auxiliary_tool(root, "cargo-fuzz")?;
     if targets.is_empty() {
         return Err(CiError::Message("fuzz selection is empty".into()));

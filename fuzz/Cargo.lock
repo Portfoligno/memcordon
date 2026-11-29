@@ -794,7 +794,6 @@ dependencies = [
  "libc",
  "memcordon-core",
  "memcordon-platform",
- "memcordon-readiness-verifier",
  "memcordon-testkit",
  "memcordon-windows-launch-core",
  "memcordon-windows-loader-lab",
@@ -860,23 +859,6 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "memcordon-readiness-verifier"
-version = "0.5.8-dev"
-dependencies = [
- "base64",
- "clap",
- "hex",
- "rustix",
- "semver",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "toml",
- "windows-sys 0.61.2",
- "zip",
 ]
 
 [[package]]
