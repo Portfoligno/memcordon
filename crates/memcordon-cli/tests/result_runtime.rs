@@ -24,6 +24,14 @@ fn request() -> DeliveryRequest {
     DeliveryRequest::new(vec![b'\n'], None, None, None)
 }
 
+fn assert_completed(runtime: &MacosDeliveryRuntime) {
+    let outcome = runtime.deliver(request());
+    assert!(
+        matches!(outcome, DeliveryOutcome::Completed { .. }),
+        "expected a successful delivery on the first attempt, got {outcome:?}"
+    );
+}
+
 fn semantic_report(directory: &std::path::Path) -> memcordon_core::ResultReport {
     let path = directory.join("source.json");
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_memcordon"));
@@ -150,10 +158,7 @@ fn delayed_native_publication_keeps_capacity_and_independent_runtime_usable() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(matches!(runtime.deliver(request()), DeliveryOutcome::Busy));
-    assert!(matches!(
-        self::runtime(1).deliver(request()),
-        DeliveryOutcome::Completed { .. }
-    ));
+    assert_completed(&self::runtime(1));
     let outcome = operation.join().unwrap();
     assert!(
         started.elapsed() < Duration::from_millis(1500),
@@ -169,10 +174,8 @@ fn delayed_native_publication_keeps_capacity_and_independent_runtime_usable() {
     );
     gate.store(true, Ordering::Release);
     drain(&runtime);
-    assert!(matches!(
-        runtime.deliver(request()),
-        DeliveryOutcome::Completed { .. }
-    ));
+    assert_completed(&runtime);
+    assert_completed(&runtime);
 }
 
 #[test]
@@ -218,10 +221,7 @@ fn worker_panic_retains_and_reaps_actual_native_writer_then_lane_reuses() {
         if observation.writer_pid.is_some() && !observation.cleanup_outstanding)
     );
     drain(&runtime);
-    assert!(matches!(
-        runtime.deliver(request()),
-        DeliveryOutcome::Completed { .. }
-    ));
+    assert_completed(&runtime);
 }
 
 #[test]

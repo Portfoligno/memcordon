@@ -22,6 +22,7 @@ const RETAINED: u64 = 4;
 const COMMITTING: u64 = 5;
 const CANCELLED: u64 = 6;
 const RESERVED: u64 = 7;
+const RECYCLING: u64 = 8;
 const STATE_BITS: u32 = u8::BITS;
 const STATE_MASK: u64 = u8::MAX as u64;
 const MAX_GENERATION: u64 = u64::MAX >> STATE_BITS;
@@ -453,16 +454,19 @@ impl MacosDeliveryRuntime {
             if value & !STATE_MASK == key && matches!(state(value), COMPLETE | RETAINED) {
                 if let Some(mut guard) = try_lock(&lane.result) {
                     if let Some(result) = guard.take() {
-                        lane.caller_done.store(true, Ordering::Release);
+                        // Advertise reusable capacity only after unlocking the
+                        // result mailbox. A COMPLETE result belongs to the
+                        // caller; do not also hand its recycling to the owner.
+                        drop(guard);
                         if state(value) == COMPLETE {
-                            let _ = lane.state.compare_exchange(
-                                value,
-                                key | IDLE,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            );
-                            let _ = lane.wake.try_send(());
+                            lane.state.store(key | IDLE, Ordering::Release);
+                        } else {
+                            // The owner still holds native cleanup, or has
+                            // just finished it. Wake it in case it saw
+                            // COMPLETE before this acknowledgment.
+                            lane.caller_done.store(true, Ordering::Release);
                         }
+                        let _ = lane.wake.try_send(());
                         return result;
                     }
                 }
@@ -586,20 +590,22 @@ fn owner_loop(inner: Arc<Inner>, index: usize, receive: mpsc::Receiver<()>) {
     let lane = &inner.lanes[index];
     loop {
         let value = lane.state.load(Ordering::Acquire);
-        if state(value) == COMPLETE && lane.caller_done.load(Ordering::Acquire) {
-            let mut result = lock(&lane.result);
-            if lane
+        if state(value) == COMPLETE
+            && lane.caller_done.load(Ordering::Acquire)
+            && lane
                 .state
                 .compare_exchange(
                     value,
-                    with_state(value, IDLE),
+                    with_state(value, RECYCLING),
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
                 .is_ok()
-            {
-                *result = None;
-            }
+        {
+            // Claim this generation before touching its result. Admission
+            // uses try_lock, so IDLE must follow the mailbox unlock.
+            *lock(&lane.result) = None;
+            lane.state.store(with_state(value, IDLE), Ordering::Release);
         }
         if inner.closing.load(Ordering::Acquire)
             && state(lane.state.load(Ordering::Acquire)) == IDLE
