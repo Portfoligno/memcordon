@@ -1110,9 +1110,23 @@ fn windows_guardian_loss_hold(args: impl Iterator<Item = OsString>) {
     io::stdout()
         .flush()
         .unwrap_or_else(|error| fail(format!("cannot publish guardian-loss readiness: {error}")));
-    // This finite emergency expiry is independent of provider-owned retirement.
-    thread::sleep(Duration::from_secs(240));
-    fail("guardian-loss fixture self-expired before provider cleanup");
+    // Only an explicit cleanup request from the owned controller pipe lets a
+    // failed observation settle normally. EOF or a broken pipe must not make
+    // the fixture exit on the successful guardian-loss path.
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let input_release = release.clone();
+    thread::spawn(move || {
+        let mut request = [0; 1];
+        if io::stdin().read_exact(&mut request).is_ok() && request == *b"\n" {
+            let _ = input_release.send(());
+        }
+    });
+    // Keep the finite emergency expiry even when the input reader sees EOF.
+    let result = released.recv_timeout(Duration::from_secs(240));
+    drop(release);
+    if result.is_err() {
+        fail("guardian-loss fixture self-expired before provider cleanup");
+    }
 }
 
 #[cfg(windows)]

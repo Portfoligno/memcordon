@@ -355,6 +355,55 @@ pub fn retain_guardian_query_capture(
     retain("guardian-query.capture.json", &bytes)
 }
 
+#[cfg(any(windows, test))]
+fn settle_failed_guardian_query(
+    error: std::io::Error,
+    input: Option<&mut dyn Write>,
+) -> memcordon_testkit::OwnedCallbackOutcome {
+    use memcordon_testkit::OwnedCallbackOutcome::{Abort, ApplicationEnded};
+
+    // This private pipe belongs to the admitted fixture's frontend. The
+    // newline lets the fixture exit normally so that the original frontend
+    // can receive and acknowledge its terminal, without pretending that the
+    // guardian-loss experiment succeeded.
+    match input
+        .ok_or_else(|| std::io::Error::other("owned fixture stdin missing"))
+        .and_then(|input| input.write_all(b"\n"))
+    {
+        Ok(()) => ApplicationEnded(error),
+        Err(release) => Abort(std::io::Error::other(format!(
+            "{error}; fixture fallback release failed: {release}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod guardian_failure_tests {
+    use super::*;
+    use memcordon_testkit::OwnedCallbackOutcome;
+
+    #[test]
+    fn guardian_query_failure_releases_fixture_for_settlement_but_stays_failed() {
+        let mut input = Vec::new();
+        let error = std::io::Error::other("association refused");
+        assert!(matches!(
+            settle_failed_guardian_query(error, Some(&mut input)),
+            OwnedCallbackOutcome::ApplicationEnded(error) if error.to_string() == "association refused"
+        ));
+        assert_eq!(input, b"\n");
+    }
+
+    #[test]
+    fn missing_fixture_input_preserves_primary_error_and_aborts() {
+        let error = std::io::Error::other("association refused");
+        assert!(matches!(
+            settle_failed_guardian_query(error, None),
+            OwnedCallbackOutcome::Abort(error)
+                if error.to_string().starts_with("association refused; fixture fallback release failed:")
+        ));
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectedArtifact {
@@ -956,14 +1005,16 @@ mod native {
     use std::fs;
     use std::io;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use memcordon_core::execution_facts::{CleanupStateV1, OutcomeKindV1};
     use memcordon_core::result_v3::{ReleaseKnowledgeV3, ResultV3};
-    use memcordon_testkit::{OutputSnapshot, ProcessTestError, WindowsImageProcess};
+    use memcordon_testkit::{
+        OutputSnapshot, OwnedCallbackOutcome, ProcessTestError, WindowsImageProcess,
+    };
 
     use super::*;
     use crate::command::CommandSpec;
@@ -971,7 +1022,7 @@ mod native {
         self as acceptance, CaseFailure, CleanupFailure, CollectedFailure, CollectionFailure,
         InstalledCase, MAX_REPORT_BYTES, MAX_STREAM_BYTES,
     };
-    use crate::windows_owned_guardian::GuardianBaseline;
+    use crate::windows_owned_guardian::{GuardianBaseline, HeldGuardian};
 
     fn read_bounded(path: &Path, bound: usize) -> Result<Vec<u8>> {
         use std::io::Read;
@@ -1528,7 +1579,10 @@ mod native {
             config.fixture.path.as_os_str().to_owned(),
             mode.into(),
         ]);
-        let command = specification.materialize()?;
+        let mut command = specification.materialize()?;
+        if mode == "windows-guardian-loss-hold" {
+            command.stdin(Stdio::piped());
+        }
         use std::os::windows::ffi::OsStrExt;
         let invocation = serde_json::to_vec(
             &serde_json::json!({"format":"memcordon.windows-installed-special-invocation","revision":1,"program_utf16":command.get_program().encode_wide().collect::<Vec<_>>(),"argv_utf16":command.get_args().map(|value|value.encode_wide().collect::<Vec<_>>()).collect::<Vec<_>>(),"cwd_utf16":config.output_directory.as_os_str().encode_wide().collect::<Vec<_>>(),"image_sha256":config.cli.sha256,"mode":mode}),
@@ -1766,6 +1820,79 @@ mod native {
         }
     }
 
+    fn observe_guardian_release(
+        cli: &Path,
+        directory: &Path,
+        case: InstalledCase,
+        expected_provider: &memcordon_core::PublicProviderBindingV1,
+        guardian: &HeldGuardian,
+        target: &memcordon_core::WindowsProcessIdentityV1,
+        work_cutoff: Instant,
+    ) -> io::Result<memcordon_core::WindowsGuardianAttemptObservation> {
+        let started = Instant::now();
+        let cutoff = work_cutoff.min(started + Duration::from_secs(30));
+        let (cutoff_qpc, qpc_frequency) = memcordon_testkit::windows_native_work_cutoff(cutoff)?;
+        // The target can write its readiness marker immediately after
+        // ResumeThread, before the launcher durably publishes target_released.
+        // Wait for the release of this same held target, not any later attempt.
+        let mut query = CommandSpec::new(cli, directory, cutoff.saturating_duration_since(started))
+            .args([
+                std::ffi::OsString::from("__observe-windows-guardian"),
+                guardian.identity.process_id.to_string().into(),
+                guardian.identity.creation_time_100ns.to_string().into(),
+                target.process_id.to_string().into(),
+                target.creation_time_100ns.to_string().into(),
+                cutoff_qpc.to_string().into(),
+                qpc_frequency.to_string().into(),
+            ])
+            .materialize()
+            .map_err(io::Error::other)?;
+        let budget = cutoff.saturating_duration_since(Instant::now());
+        if budget.is_zero() {
+            return Err(io::Error::other(
+                "original guardian release query cutoff elapsed before spawn",
+            ));
+        }
+        let frame_bound = memcordon_core::WindowsGuardianAttemptObservation::MAX_FRAME_BYTES;
+        let output =
+            memcordon_testkit::run_with_deadline_output_limit(&mut query, budget, frame_bound);
+        let query_directory = directory.join(format!("{}.guardian-query", case.name()));
+        fs::create_dir(&query_directory)?;
+        retain_guardian_query_capture(&query_directory, &output).map_err(io::Error::other)?;
+        let output = output.map_err(io::Error::other)?;
+        if output.stdout.len() > frame_bound || !output.status.success() {
+            let mut failure = format!(
+                "live guardian association query failed or exceeded bound; native exit {:?}",
+                output.status.code()
+            );
+            append_package_stderr(&mut failure, &output.stderr);
+            return Err(io::Error::other(failure));
+        }
+        let observed =
+            memcordon_core::WindowsGuardianAttemptObservation::from_wire_json(&output.stdout)
+                .map_err(io::Error::other)?;
+        if &observed.association.provider != expected_provider
+            || observed.guardian_identity.process_id != guardian.identity.process_id
+            || observed.guardian_identity.creation_time_100ns
+                != guardian.identity.creation_time_100ns
+            || observed.live_target_identity.as_ref() != Some(target)
+        {
+            return Err(io::Error::other(
+                "live association differs from independently held guardian, target or provider",
+            ));
+        }
+        fs::write(
+            directory.join(format!("{}.guardian-live-association.json", case.name())),
+            &output.stdout,
+        )?;
+        if Instant::now() >= cutoff {
+            return Err(io::Error::other(
+                "original guardian release query cutoff elapsed before acceptance",
+            ));
+        }
+        Ok(observed)
+    }
+
     fn run_case(
         config: &InstalledWindowsPayload,
         case: InstalledCase,
@@ -1817,95 +1944,95 @@ mod native {
             let cli = config.cli.path.clone();
             let output_directory = config.output_directory.clone();
             let fixture = config.fixture.path.clone();
-            let budget = deadlines.work_budget(Duration::from_secs(180))?;
-            let execution = memcordon_testkit::run_with_deadline_owned_spawn_with_io_output_limit(
+            let cutoff = deadlines
+                .work
+                .min(Instant::now() + Duration::from_secs(180));
+            let execution = memcordon_testkit::run_until_owned_spawn_with_io_output_limit_outcome(
                 command,
-                budget,
+                cutoff,
                 MAX_STREAM_BYTES,
                 |mut command| command.spawn(),
-                move |_, _, snapshot| {
-                    *observed_output
-                        .lock()
-                        .map_err(|_| io::Error::other("output observer poisoned"))? =
-                        Some(snapshot.clone());
-                    let ready = wait_ready(&snapshot, case, &fixture, deadlines.work)?;
-                    let held_rows=ready.iter().map(|process|Ok(serde_json::json!({"pid":process.identity.pid,"birth":process.identity.birth,"live":!process.has_exited()?}))).collect::<io::Result<Vec<_>>>()?;
-                    let before=serde_json::to_vec(&serde_json::json!({"format":"memcordon.windows-installed-special-native","revision":1,"case":case,"fixture_path":fixture,"expected_provider":expected_provider,"family":held_rows})).map_err(io::Error::other)?;
-                    retain_package_leaf(
-                        &output_directory,
-                        &format!("{}.native-before.json", case.name()),
-                        &before,
-                        None,
-                    )
-                    .map_err(io::Error::other)?;
-                    *observed_family
-                        .lock()
-                        .map_err(|_| io::Error::other("fixture family owner poisoned"))? = ready;
-                    if case.is_guardian_loss() {
-                        let mut guardian =
-                            baseline.hold_new_guardian().map_err(io::Error::other)?;
-                        let query_budget = deadlines
-                            .work_budget(Duration::from_secs(30))
-                            .map_err(io::Error::other)?;
-                        let mut command = CommandSpec::new(&cli, &output_directory, query_budget)
-                            .args([
-                                std::ffi::OsString::from("__observe-windows-guardian"),
-                                guardian.identity.process_id.to_string().into(),
-                                guardian.identity.creation_time_100ns.to_string().into(),
-                            ])
-                            .materialize()
-                            .map_err(io::Error::other)?;
-                        let output = memcordon_testkit::run_with_deadline_output_limit(
-                            &mut command,
-                            query_budget,
-                            16 * 1024,
-                        );
-                        let query_directory =
-                            output_directory.join(format!("{}.guardian-query", case.name()));
-                        fs::create_dir(&query_directory)?;
-                        retain_guardian_query_capture(&query_directory, &output)
-                            .map_err(io::Error::other)?;
-                        let output = output.map_err(io::Error::other)?;
-                        if output.stdout.len() > 16 * 1024 || !output.status.success() {
-                            let mut failure = format!(
-                                "live guardian association query failed or exceeded bound; native exit {:?}",
-                                output.status.code()
-                            );
-                            append_package_stderr(&mut failure, &output.stderr);
-                            return Err(io::Error::other(failure));
-                        }
-                        fs::write(
-                            output_directory
-                                .join(format!("{}.guardian-live-association.json", case.name())),
-                            &output.stdout,
-                        )?;
-                        let observed: memcordon_core::WindowsGuardianAttemptObservation =
-                            serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
-                        if !observed.is_consistent()
-                            || observed.association.provider != expected_provider
-                            || observed.guardian_identity.process_id != guardian.identity.process_id
-                            || observed.guardian_identity.creation_time_100ns
-                                != guardian.identity.creation_time_100ns
-                        {
-                            return Err(io::Error::other(
-                                "live association differs from independently held guardian/provider",
-                            ));
-                        }
-                        *observed_association.lock().map_err(|_| {
-                            io::Error::other("guardian association owner poisoned")
-                        })? = Some(observed);
-                        let guardian_identity = guardian.identity.clone();
-                        guardian.terminate_owned().map_err(io::Error::other)?;
-                        let action=serde_json::to_vec(&serde_json::json!({"format":"memcordon.windows-installed-guardian-action","revision":1,"guardian":guardian_identity,"api":"TerminateProcess","exit_code_operand":137,"call_succeeded":true,"native_exit_status":guardian.native_exit_status().map_err(io::Error::other)?,"held_process_retired":guardian.has_retired().map_err(io::Error::other)?})).map_err(io::Error::other)?;
+                move |_, mut input, snapshot| {
+                    let mut fixture_can_be_released = false;
+                    let mut guardian_terminated = false;
+                    let result = (|| -> io::Result<()> {
+                        *observed_output
+                            .lock()
+                            .map_err(|_| io::Error::other("output observer poisoned"))? =
+                            Some(snapshot.clone());
+                        let ready = wait_ready(&snapshot, case, &fixture, cutoff)?;
+                        let target = if case.is_guardian_loss() {
+                            let held = ready.first().ok_or_else(|| {
+                                io::Error::other("original guardian target not held")
+                            })?;
+                            if held.has_exited()? {
+                                return Err(io::Error::other(
+                                    "held guardian target already exited",
+                                ));
+                            }
+                            Some(memcordon_core::WindowsProcessIdentityV1 {
+                                process_id: held.identity.pid,
+                                creation_time_100ns: u64::try_from(held.identity.birth)
+                                    .map_err(io::Error::other)?,
+                            })
+                        } else {
+                            None
+                        };
+                        let held_rows=ready.iter().map(|process|Ok(serde_json::json!({"pid":process.identity.pid,"birth":process.identity.birth,"live":!process.has_exited()?}))).collect::<io::Result<Vec<_>>>()?;
+                        *observed_family
+                            .lock()
+                            .map_err(|_| io::Error::other("fixture family owner poisoned"))? =
+                            ready;
+                        fixture_can_be_released = target.is_some();
+                        let before=serde_json::to_vec(&serde_json::json!({"format":"memcordon.windows-installed-special-native","revision":1,"case":case,"fixture_path":fixture,"expected_provider":expected_provider,"family":held_rows})).map_err(io::Error::other)?;
                         retain_package_leaf(
                             &output_directory,
-                            &format!("{}.guardian-action.json", case.name()),
-                            &action,
+                            &format!("{}.native-before.json", case.name()),
+                            &before,
                             None,
                         )
                         .map_err(io::Error::other)?;
+                        if let Some(target) = target {
+                            let mut guardian =
+                                baseline.hold_new_guardian().map_err(io::Error::other)?;
+                            let observed = observe_guardian_release(
+                                &cli,
+                                &output_directory,
+                                case,
+                                &expected_provider,
+                                &guardian,
+                                &target,
+                                cutoff,
+                            )?;
+                            *observed_association.lock().map_err(|_| {
+                                io::Error::other("guardian association owner poisoned")
+                            })? = Some(observed);
+                            let guardian_identity = guardian.identity.clone();
+                            fixture_can_be_released = false;
+                            guardian.terminate_owned().map_err(io::Error::other)?;
+                            guardian_terminated = true;
+                            let action=serde_json::to_vec(&serde_json::json!({"format":"memcordon.windows-installed-guardian-action","revision":1,"guardian":guardian_identity,"api":"TerminateProcess","exit_code_operand":137,"call_succeeded":true,"native_exit_status":guardian.native_exit_status().map_err(io::Error::other)?,"held_process_retired":guardian.has_retired().map_err(io::Error::other)?})).map_err(io::Error::other)?;
+                            retain_package_leaf(
+                                &output_directory,
+                                &format!("{}.guardian-action.json", case.name()),
+                                &action,
+                                None,
+                            )
+                            .map_err(io::Error::other)?;
+                        }
+                        Ok(())
+                    })();
+                    match result {
+                        Ok(()) => OwnedCallbackOutcome::Completed,
+                        Err(error) if guardian_terminated => {
+                            OwnedCallbackOutcome::ApplicationEnded(error)
+                        }
+                        Err(error) if fixture_can_be_released => settle_failed_guardian_query(
+                            error,
+                            input.as_mut().map(|input| input as &mut dyn Write),
+                        ),
+                        Err(error) => OwnedCallbackOutcome::Abort(error),
                     }
-                    Ok(())
                 },
             );
             if case == InstalledCase::SamplingPopulation {
@@ -1923,6 +2050,18 @@ mod native {
                 ),
                 Err(ProcessTestError::Timeout { stdout, stderr, .. }) => {
                     (stdout, stderr, None, true, None)
+                }
+                Err(ref error @ ProcessTestError::ApplicationEnded { ref settlement, .. })
+                    if settlement.is_ok() =>
+                {
+                    let output = settlement.as_ref().expect("natural settlement");
+                    (
+                        output.stdout.clone(),
+                        output.stderr.clone(),
+                        output.status.code(),
+                        false,
+                        Some(error.to_string()),
+                    )
                 }
                 Err(error) => {
                     let snapshot = captured
