@@ -1617,6 +1617,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<i32> {
             return Ok(0);
         }
         Some("restricted-frontend") => return native::restricted_frontend(args),
+        Some("detached-restricted-frontend") => return native::detached_restricted_frontend(args),
         Some("system-frontend") => return native::system_frontend(args),
         Some("system-restricted-frontend") => return native::system_restricted_frontend(args),
         Some("system-restricted-gate-control-frontend") => {

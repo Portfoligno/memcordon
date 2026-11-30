@@ -856,23 +856,32 @@ fn frontend_os_error(operation: &'static str) -> io::Error {
 /// Trusted test launcher only: it changes the frontend caller envelope and waits
 /// for that frontend. The installed provider remains the workload supervisor.
 pub fn restricted_frontend(arguments: impl Iterator<Item = std::ffi::OsString>) -> io::Result<i32> {
-    launch_frontend(arguments, true, None, false, None, false)
+    launch_frontend(arguments, true, None, false, None, false, 0)
+}
+
+/// Owner probes use redirected streams and need no console allocation or attachment.
+pub fn detached_restricted_frontend(
+    arguments: impl Iterator<Item = std::ffi::OsString>,
+) -> io::Result<i32> {
+    use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+
+    launch_frontend(arguments, true, None, false, None, false, DETACHED_PROCESS)
 }
 
 pub fn system_frontend(arguments: impl Iterator<Item = std::ffi::OsString>) -> io::Result<i32> {
-    launch_frontend(arguments, false, None, true, None, false)
+    launch_frontend(arguments, false, None, true, None, false, 0)
 }
 
 pub fn system_restricted_frontend(
     arguments: impl Iterator<Item = std::ffi::OsString>,
 ) -> io::Result<i32> {
-    launch_frontend(arguments, true, None, true, None, false)
+    launch_frontend(arguments, true, None, true, None, false, 0)
 }
 
 pub fn reduced_compiler_frontend(
     arguments: impl Iterator<Item = std::ffi::OsString>,
 ) -> io::Result<i32> {
-    launch_frontend(arguments, false, None, true, None, true)
+    launch_frontend(arguments, false, None, true, None, true, 0)
 }
 
 pub fn system_restricted_gate_control_frontend(
@@ -888,6 +897,7 @@ pub fn system_restricted_gate_control_frontend(
         true,
         Some(Path::new(&descriptor)),
         false,
+        0,
     )
 }
 
@@ -904,6 +914,7 @@ pub fn system_sentinel_frontend(
         true,
         None,
         false,
+        0,
     )
 }
 
@@ -920,6 +931,7 @@ pub fn sentinel_frontend(
         false,
         None,
         false,
+        0,
     )
 }
 
@@ -988,6 +1000,7 @@ fn launch_frontend(
     system_environment: bool,
     gate_control_descriptor: Option<&Path>,
     reduced_compiler: bool,
+    console_flags: u32,
 ) -> io::Result<i32> {
     let original_watchdog = std::time::Instant::now() + std::time::Duration::from_secs(660);
     use super::compiler_authority::{qualification_premise, qualification_stage};
@@ -1165,6 +1178,7 @@ fn launch_frontend(
                 1,
                 CREATE_SUSPENDED
                     | EXTENDED_STARTUPINFO_PRESENT
+                    | console_flags
                     | if system_environment {
                         CREATE_UNICODE_ENVIRONMENT
                     } else {

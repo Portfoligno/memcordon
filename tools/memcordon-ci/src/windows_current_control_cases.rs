@@ -435,7 +435,7 @@ fn run_held(
             let mut command=std::process::Command::new(probe_fixture);
             command.current_dir(probe_directory);
             command.env_clear();for entry in &probe_environment {if entry.name.first()!=Some(&u16::from(b'=')){command.env(std::ffi::OsString::from_wide(&entry.name),std::ffi::OsString::from_wide(&entry.value));}}
-            command.args(["consumer-readiness-windows","restricted-frontend"]).arg(probe_fixture).args(["consumer-readiness-windows","owner-request-probe"]).arg(serde_json::to_string(&request).map_err(io::Error::other)?).stdin(std::process::Stdio::null());
+            command.args(["consumer-readiness-windows","detached-restricted-frontend"]).arg(probe_fixture).args(["consumer-readiness-windows","owner-request-probe"]).arg(serde_json::to_string(&request).map_err(io::Error::other)?).stdin(std::process::Stdio::null());
             let argv=command.get_args().map(|arg|arg.encode_wide().collect::<Vec<_>>()).collect::<Vec<_>>();
             let before=target.wait()?;
             let remaining=original_cutoff.saturating_duration_since(Instant::now());
