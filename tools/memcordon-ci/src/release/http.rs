@@ -177,6 +177,15 @@ pub(crate) fn wire_request_to(
             );
         }
     }
+    if method == "GET" && is_throttled(status, &observed) {
+        // A provider's error page must not consume the artifact byte budget
+        // or prevent the shared budget from seeing its retry headers.
+        return Ok(StreamedResponse {
+            status,
+            headers: observed,
+            length: 0,
+        });
+    }
     // The wire bound is inclusive. ureq's LimitReader rejects its next EOF
     // probe once exactly the configured length was read. Probe at most one
     // extra byte ourselves, rejecting overflow before retaining that byte.
@@ -297,17 +306,10 @@ impl ReadBudget {
         for attempt in 0..4 {
             self.wait()?;
             let response = transport.request("GET", url, headers, &[], self.deadline, maximum)?;
-            if response.status != 429
-                && !(response.status == 403
-                    && response
-                        .headers
-                        .get("x-ratelimit-remaining")
-                        .is_some_and(|remaining| remaining == "0"))
-            {
+            if !is_throttled(response.status, &response.headers) {
                 return Ok(response);
             }
-            let delay = retry_hint(&response).unwrap_or(Duration::from_secs(1 << attempt));
-            self.delay(delay)?;
+            self.delay(retry_delay(&response.headers, attempt))?;
         }
         Err(CiError::Message("HTTP throttle retry limit reached".into()))
     }
@@ -326,53 +328,52 @@ impl ReadBudget {
             destination.seek(SeekFrom::Start(0))?;
             let response =
                 transport.request_to(url, headers, self.deadline, maximum, destination)?;
-            if response.status != 429
-                && !(response.status == 403
-                    && response
-                        .headers
-                        .get("x-ratelimit-remaining")
-                        .is_some_and(|remaining| remaining == "0"))
-            {
+            if !is_throttled(response.status, &response.headers) {
                 return Ok(response);
             }
-            let hint = Response {
-                status: response.status,
-                headers: response.headers,
-                body: Vec::new(),
-            };
-            self.delay(retry_hint(&hint).unwrap_or(Duration::from_secs(1 << attempt)))?;
+            self.delay(retry_delay(&response.headers, attempt))?;
         }
         Err(CiError::Message("HTTP throttle retry limit reached".into()))
     }
 }
 
-fn retry_hint(response: &Response) -> Option<Duration> {
-    if let Some(value) = response.headers.get("retry-after") {
+fn is_throttled(status: u16, headers: &BTreeMap<String, String>) -> bool {
+    status == 429
+        || (status == 403
+            && (headers.contains_key("retry-after")
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|remaining| remaining == "0")))
+}
+
+fn retry_delay(headers: &BTreeMap<String, String>, attempt: u32) -> Duration {
+    let after = headers.get("retry-after").and_then(|value| {
         if let Ok(seconds) = value.parse::<u64>() {
             return Some(Duration::from_secs(seconds));
         }
-        if let Ok(date) =
+        let date =
             time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
-        {
-            let seconds = date
-                .unix_timestamp()
-                .saturating_sub(time::OffsetDateTime::now_utc().unix_timestamp());
-            return Some(Duration::from_secs(u64::try_from(seconds.max(0)).ok()?));
-        }
-    }
-    let reset = response
-        .headers
-        .get("x-ratelimit-reset")?
-        .parse::<i64>()
-        .ok()?;
-    Some(Duration::from_secs(
-        u64::try_from(
-            reset
-                .saturating_sub(time::OffsetDateTime::now_utc().unix_timestamp())
-                .max(0),
-        )
-        .ok()?,
-    ))
+                .ok()?;
+        Some(until_epoch_second(date.unix_timestamp()))
+    });
+    let reset = headers
+        .get("x-ratelimit-remaining")
+        .filter(|remaining| *remaining == "0")
+        .and_then(|_| headers.get("x-ratelimit-reset"))
+        .and_then(|value| value.parse().ok())
+        .map(until_epoch_second);
+    after
+        .into_iter()
+        .chain(reset)
+        .max()
+        .unwrap_or_else(|| Duration::from_secs(60 << attempt))
+}
+
+fn until_epoch_second(timestamp: i64) -> Duration {
+    let now = time::OffsetDateTime::now_utc();
+    // Convert the absolute instant without truncating a fractional wait.
+    let seconds = timestamp.saturating_sub(now.unix_timestamp()).max(0);
+    Duration::from_secs(seconds.unsigned_abs())
 }
 
 /// Artifact redirects never carry the caller's token to the storage destination.

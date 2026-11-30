@@ -12,6 +12,7 @@ pub const SESSION_HEADER: &str = "x-memcordon-fixture-session";
 #[serde(rename_all = "kebab-case")]
 pub enum FixtureService {
     GithubApi,
+    GithubDownload,
     GithubUpload,
     RegistryUpload,
     RegistryIndex,
@@ -22,6 +23,7 @@ impl FixtureService {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::GithubApi => "github-api",
+            Self::GithubDownload => "github-download",
             Self::GithubUpload => "github-upload",
             Self::RegistryUpload => "registry-upload",
             Self::RegistryIndex => "registry-index",
@@ -32,6 +34,7 @@ impl FixtureService {
     pub fn parse(value: &str) -> Option<Self> {
         [
             Self::GithubApi,
+            Self::GithubDownload,
             Self::GithubUpload,
             Self::RegistryUpload,
             Self::RegistryIndex,

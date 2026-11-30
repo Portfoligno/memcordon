@@ -357,9 +357,25 @@ fn actual_http_fixture_commits_received_bytes_and_rejects_duplicate_effect() {
         1
     );
     assert_eq!(server::read_snapshot(root.path()).unwrap().effects.len(), 2);
+    let browser = "https://github.com/fixture/repository/releases/download/1.2.3/asset.bin";
+    assert_eq!(request(&transport, "GET", browser, &[], &[]).status, 404);
+    assert_eq!(
+        request(
+            &transport,
+            "PATCH",
+            "https://api.github.com/repos/fixture/repository/releases/1",
+            &github_headers(),
+            br#"{"draft":false}"#,
+        )
+        .status,
+        200
+    );
+    let public = request(&transport, "GET", browser, &[], &[]);
+    assert_eq!(public.status, 200);
+    assert_eq!(public.body, bytes);
     fixture.stop();
     assert_eq!(
         server::read_snapshot(root.path()).unwrap().body_downloads,
-        2
+        3
     );
 }

@@ -88,9 +88,6 @@ fn redirects_and_throttle_preserve_one_deadline_and_strip_storage_credentials() 
         .headers
         .insert("location".into(), "https://storage.example/archive".into());
     let mut throttle = response(403, vec![]);
-    throttle
-        .headers
-        .insert("x-ratelimit-remaining".into(), "0".into());
     throttle.headers.insert("retry-after".into(), "0".into());
     let expected = b"archive bytes";
     let transport = Script::new(vec![redirect, throttle, response(200, expected.to_vec())]);
@@ -124,20 +121,31 @@ fn expired_and_excessive_retry_budgets_never_issue_another_read() {
             .is_err()
     );
     assert!(empty.calls.lock().unwrap().is_empty());
-    let mut throttled = response(429, vec![]);
-    throttled.headers.insert("retry-after".into(), "60".into());
-    let transport = Script::new(vec![throttled]);
-    assert!(
-        ReadBudget::new(Instant::now() + Duration::from_secs(1))
-            .read(
-                &transport,
-                &Url::parse("https://example.com").unwrap(),
-                &[],
-                1
-            )
-            .is_err()
+    let mut secondary = response(403, vec![]);
+    secondary.headers.insert("retry-after".into(), "60".into());
+    let mut primary = response(403, vec![]);
+    primary.headers.insert("retry-after".into(), "0".into());
+    primary
+        .headers
+        .insert("x-ratelimit-remaining".into(), "0".into());
+    primary.headers.insert(
+        "x-ratelimit-reset".into(),
+        (time::OffsetDateTime::now_utc().unix_timestamp() + 60).to_string(),
     );
-    assert_eq!(transport.calls.lock().unwrap().len(), 1);
+    for throttled in [secondary, primary, response(429, vec![])] {
+        let transport = Script::new(vec![throttled]);
+        assert!(
+            ReadBudget::new(Instant::now() + Duration::from_secs(1))
+                .read(
+                    &transport,
+                    &Url::parse("https://example.com").unwrap(),
+                    &[],
+                    1
+                )
+                .is_err()
+        );
+        assert_eq!(transport.calls.lock().unwrap().len(), 1);
+    }
     for status in [401, 403, 404, 500] {
         let transport = Script::new(vec![response(status, vec![])]);
         let error = http::download(
@@ -277,8 +285,17 @@ impl Transport for PublicationRemote<'_> {
             "/repos/example/repository/releases"=>Ok(json_response(json!([{"id":7,"tag_name":"1.2.3","body":self.bundle.metadata.notes,"prerelease":false,"draft":!*self.public.lock().unwrap()}]))),
             "/repos/example/repository/releases/7/assets"=>Ok(json_response(Value::Array(self.bundle.metadata.files.iter().enumerate().map(|(index,row)| json!({"id":100+index,"name":row.name,"size":row.byte_len,"state":"uploaded","digest":format!("sha256:{}",row.sha256)})).collect()))),
             _=>{
-                let index=path.strip_prefix("/repos/example/repository/releases/assets/").expect("unexpected publication URL").parse::<usize>().unwrap()-100;
                 assert!(!headers.iter().any(|(name,_)| name.eq_ignore_ascii_case("authorization")));
+                if url.host_str() == Some("api.github.com") && path.starts_with("/repos/example/repository/releases/assets/") {
+                    let mut throttled = response(403, Vec::new());
+                    throttled.headers.insert("x-ratelimit-remaining".into(), "0".into());
+                    throttled.headers.insert("x-ratelimit-reset".into(), (time::OffsetDateTime::now_utc().unix_timestamp() + 3600).to_string());
+                    return Ok(throttled);
+                }
+                assert_eq!(url.host_str(), Some("github.com"));
+                assert!(*self.public.lock().unwrap());
+                let name = path.strip_prefix("/example/repository/releases/download/1.2.3/").expect("unexpected public download URL");
+                let index = self.bundle.metadata.files.iter().position(|row| row.name == name).unwrap();
                 assert_eq!(maximum,self.bundle.metadata.files[index].byte_len);
                 *self.anonymous_reads.lock().unwrap()+=1;
                 let mut bytes=self.bundle.payloads[index].clone();

@@ -81,6 +81,7 @@ pub fn service(logical: &Url) -> Result<FixtureService> {
     }
     match logical.host_str() {
         Some("api.github.com") => Ok(FixtureService::GithubApi),
+        Some("github.com") => Ok(FixtureService::GithubDownload),
         Some("uploads.github.com") => Ok(FixtureService::GithubUpload),
         Some("crates.io") if logical.path() == "/api/v1/crates/new" => {
             Ok(FixtureService::RegistryUpload)

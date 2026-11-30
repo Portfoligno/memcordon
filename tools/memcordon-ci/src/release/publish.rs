@@ -465,7 +465,8 @@ impl<'a, T: Transport> Publisher<'a, T> {
                     detail: "asset name/size/state differs".into(),
                 });
             }
-            if let Some(digest) = asset.get("digest").and_then(Value::as_str)
+            if !public
+                && let Some(digest) = asset.get("digest").and_then(Value::as_str)
                 && let Some(digest) = digest.strip_prefix("sha256:")
             {
                 return Ok(if digest == record.sha256 {
@@ -476,17 +477,34 @@ impl<'a, T: Transport> Publisher<'a, T> {
                     }
                 });
             }
-            let url = self.api(&["releases", "assets", &id(asset)?.to_string()])?;
-            let headers = if public {
-                vec![
-                    ("Accept".into(), "application/octet-stream".into()),
-                    ("User-Agent".into(), "memcordon-ci".into()),
-                ]
+            let (url, headers) = if public {
+                // Use the canonical browser_download_url route for the validated
+                // repository, release tag, and asset name.
+                let mut url = Url::parse("https://github.com").expect("constant URL");
+                url.path_segments_mut()
+                    .expect("HTTPS base")
+                    .extend(self.view.repository.split('/'))
+                    .extend([
+                        "releases",
+                        "download",
+                        &self.view.version.to_string(),
+                        &record.name,
+                    ]);
+                (
+                    url,
+                    vec![
+                        ("Accept".into(), "application/octet-stream".into()),
+                        ("User-Agent".into(), "memcordon-ci".into()),
+                    ],
+                )
             } else {
                 let mut headers = self.credentials.github_headers();
                 headers.retain(|(name, _)| name != "Accept");
                 headers.push(("Accept".into(), "application/octet-stream".into()));
-                headers
+                (
+                    self.api(&["releases", "assets", &id(asset)?.to_string()])?,
+                    headers,
+                )
             };
             let bytes = http::download(
                 self.transport,

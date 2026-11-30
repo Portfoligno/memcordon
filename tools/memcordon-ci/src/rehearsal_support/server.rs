@@ -765,6 +765,7 @@ async fn route(
     } = request;
     match service {
         FixtureService::GithubApi => github(shared, method, path, query, accept, incoming).await,
+        FixtureService::GithubDownload => github_download(shared, method, path).await,
         FixtureService::GithubUpload => {
             asset_upload(shared, method, path, query, incoming, body_len).await
         }
@@ -774,6 +775,64 @@ async fn route(
         FixtureService::Redirect => redirect_download(shared, method, path).await,
     }
 }
+
+async fn github_download(shared: &Shared, method: &str, path: &str) -> Result<Routed> {
+    let selection = &shared.setup.selection;
+    let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+    let repository: Vec<_> = selection.repository.split('/').collect();
+    let [owner, repo, "releases", "download", tag, name] = parts.as_slice() else {
+        return Err(invalid("fixture browser download route differs"));
+    };
+    if method != "GET" || [*owner, *repo] != repository.as_slice() || *tag != selection.version {
+        return Err(invalid("fixture browser download identity differs"));
+    }
+    let snapshot = shared.snapshot.lock().await;
+    if shared.setup.fault == Fault::Private
+        || !snapshot
+            .release
+            .as_ref()
+            .is_some_and(|release| !release.draft)
+    {
+        return Ok(Routed::Reply(simple(404, b"public release absent")));
+    }
+    let asset = snapshot
+        .assets
+        .iter()
+        .find(|asset| asset.name == *name)
+        .ok_or_else(|| invalid("fixture public asset missing"))?
+        .clone();
+    drop(snapshot);
+    github_asset_download(shared, path, &asset).await
+}
+
+async fn github_asset_download(shared: &Shared, path: &str, asset: &AssetState) -> Result<Routed> {
+    let mut snapshot = shared.snapshot.lock().await;
+    if let Fault::Redirect { kind } = &shared.setup.fault {
+        snapshot.fault_reached = true;
+        save(shared, &snapshot)?;
+        let destination = match kind {
+            RedirectKind::Controlled => {
+                format!("https://memcordon-rehearsal.invalid/assets/{}", asset.id)
+            }
+            RedirectKind::Loop => path.to_owned(),
+            RedirectKind::UnknownOrigin => "https://unrecognized-rehearsal.invalid/asset".into(),
+        };
+        return Ok(Routed::Reply(redirect(&destination)?));
+    }
+    let (corrupt, truncate) = if let Fault::CorruptAsset { truncate } = &shared.setup.fault {
+        snapshot.fault_reached = true;
+        save(shared, &snapshot)?;
+        (true, *truncate)
+    } else {
+        (false, false)
+    };
+    Ok(Routed::File {
+        path: shared.root.join(&asset.path),
+        corrupt,
+        truncate,
+    })
+}
+
 async fn github(
     shared: &Shared,
     method: &str,
@@ -897,33 +956,8 @@ async fn github(
                 .find(|asset| asset.id == id)
                 .ok_or_else(|| invalid("fixture asset missing"))?
                 .clone();
-            if let Fault::Redirect { kind } = &shared.setup.fault {
-                snapshot.fault_reached = true;
-                save(shared, &snapshot)?;
-                let destination = match kind {
-                    RedirectKind::Controlled => {
-                        format!("https://memcordon-rehearsal.invalid/assets/{id}")
-                    }
-                    RedirectKind::Loop => format!("https://api.github.com{path}"),
-                    RedirectKind::UnknownOrigin => {
-                        "https://unrecognized-rehearsal.invalid/asset".into()
-                    }
-                };
-                return Ok(Routed::Reply(redirect(&destination)?));
-            }
-            let (corrupt, truncate) = if let Fault::CorruptAsset { truncate } = &shared.setup.fault
-            {
-                snapshot.fault_reached = true;
-                save(shared, &snapshot)?;
-                (true, *truncate)
-            } else {
-                (false, false)
-            };
-            return Ok(Routed::File {
-                path: shared.root.join(asset.path),
-                corrupt,
-                truncate,
-            });
+            drop(snapshot);
+            return github_asset_download(shared, path, &asset).await;
         }
         ("PATCH", ["releases", "1"]) => {
             let value = body_json(incoming)?;
