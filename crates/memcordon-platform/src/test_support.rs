@@ -3629,87 +3629,88 @@ impl OuterTestBoundary {
     }
 
     pub fn after_spawn(child: &Child) -> io::Result<Self> {
-        use std::mem::size_of;
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-        };
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{HANDLE, RtlNtStatusToDosError};
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         };
-        use windows_sys::Win32::System::Threading::{
-            OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
-        };
+        use windows_sys::Win32::System::Threading::{ResumeThread, THREAD_SUSPEND_RESUME};
+
+        #[link(name = "ntdll", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn NtGetNextThread(
+                process: HANDLE,
+                previous: HANDLE,
+                desired_access: u32,
+                handle_attributes: u32,
+                flags: u32,
+                thread: *mut HANDLE,
+            ) -> i32;
+        }
 
         // SAFETY: null security/name creates an unnamed job owned by this process.
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job.is_null() {
             return Err(io::Error::last_os_error());
         }
+        let boundary = Self { job };
         let mut information = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let length = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
-            .map_err(io::Error::other)?;
         // SAFETY: the information pointer is valid for the supplied structure size.
-        let configured = unsafe {
+        if unsafe {
             SetInformationJobObject(
-                job,
+                boundary.job,
                 JobObjectExtendedLimitInformation,
                 (&raw const information).cast(),
-                length,
+                std::mem::size_of_val(&information) as u32,
             )
-        };
-        // SAFETY: Child's raw handle is valid while `child` is borrowed.
-        let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle().cast()) };
-        if configured == 0 || assigned == 0 {
-            let error = io::Error::last_os_error();
-            // SAFETY: job was created successfully and has not yet been closed.
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
-            return Err(error);
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let process = child.as_raw_handle();
+        // SAFETY: Child's process handle is held throughout admission.
+        if unsafe { AssignProcessToJobObject(boundary.job, process) } == 0 {
+            return Err(io::Error::last_os_error());
         }
 
-        // The standard Child API exposes the process handle but not the primary thread handle.
-        // Enumerate the just-created process's threads while it remains suspended, then resume
-        // them only after assignment to the kill-on-close Job Object.
-        // SAFETY: snapshot flags and process id are plain values.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-            let error = io::Error::last_os_error();
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
-            return Err(error);
-        }
-        let mut entry = THREADENTRY32 {
-            dwSize: u32::try_from(size_of::<THREADENTRY32>()).map_err(io::Error::other)?,
-            ..Default::default()
+        // Stable std exposes the process handle alone. The suspended child has
+        // one initial thread, so query it through the held process handle.
+        // SAFETY: null requests the first thread. Only the output handle is written.
+        let mut thread = std::ptr::null_mut();
+        let status = unsafe {
+            NtGetNextThread(
+                process,
+                std::ptr::null_mut(),
+                THREAD_SUSPEND_RESUME,
+                0,
+                0,
+                &raw mut thread,
+            )
         };
-        let mut found = false;
-        // SAFETY: entry points to initialized writable storage of the declared size.
-        let mut available = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-        while available {
-            if entry.th32OwnerProcessID == child.id() {
-                // SAFETY: the thread id came from the OS snapshot.
-                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-                if !thread.is_null() {
-                    // SAFETY: the handle has suspend/resume access and is closed below.
-                    if unsafe { ResumeThread(thread) } == 1 {
-                        found = true;
-                    }
-                    unsafe { windows_sys::Win32::Foundation::CloseHandle(thread) };
-                }
-            }
-            // SAFETY: entry remains valid writable storage.
-            available = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        if status < 0 {
+            // SAFETY: the kernel returned an NTSTATUS from the thread query.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            return Err(io::Error::other(format!(
+                "NtGetNextThread for suspended test process failed: {status:#x}; {}",
+                io::Error::from_raw_os_error(code as i32)
+            )));
         }
-        // SAFETY: snapshot is an owned valid handle.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(snapshot) };
-        if !found {
-            let error = io::Error::other("could not resume suspended test process thread");
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
-            return Err(error);
+        if thread.is_null() {
+            return Err(io::Error::other("suspended test process thread missing"));
         }
-        Ok(Self { job })
+        // SAFETY: the successful query transferred an owned thread handle.
+        let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+        // SAFETY: the thread is held with suspend/resume access and its Job is configured.
+        match unsafe { ResumeThread(thread.as_raw_handle()) } {
+            1 => Ok(boundary),
+            u32::MAX => Err(io::Error::last_os_error()),
+            count => Err(io::Error::other(format!(
+                "suspended test process thread suspend count was {count}, expected 1"
+            ))),
+        }
     }
 
     pub fn terminate(&self) -> io::Result<()> {

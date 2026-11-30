@@ -856,32 +856,30 @@ fn frontend_os_error(operation: &'static str) -> io::Error {
 /// Trusted test launcher only: it changes the frontend caller envelope and waits
 /// for that frontend. The installed provider remains the workload supervisor.
 pub fn restricted_frontend(arguments: impl Iterator<Item = std::ffi::OsString>) -> io::Result<i32> {
-    launch_frontend(arguments, true, None, false, None, false, 0)
+    launch_frontend(arguments, true, None, false, None, false, false)
 }
 
 /// Owner probes use redirected streams and need no console allocation or attachment.
 pub fn detached_restricted_frontend(
     arguments: impl Iterator<Item = std::ffi::OsString>,
 ) -> io::Result<i32> {
-    use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
-
-    launch_frontend(arguments, true, None, false, None, false, DETACHED_PROCESS)
+    launch_frontend(arguments, true, None, false, None, false, true)
 }
 
 pub fn system_frontend(arguments: impl Iterator<Item = std::ffi::OsString>) -> io::Result<i32> {
-    launch_frontend(arguments, false, None, true, None, false, 0)
+    launch_frontend(arguments, false, None, true, None, false, false)
 }
 
 pub fn system_restricted_frontend(
     arguments: impl Iterator<Item = std::ffi::OsString>,
 ) -> io::Result<i32> {
-    launch_frontend(arguments, true, None, true, None, false, 0)
+    launch_frontend(arguments, true, None, true, None, false, false)
 }
 
 pub fn reduced_compiler_frontend(
     arguments: impl Iterator<Item = std::ffi::OsString>,
 ) -> io::Result<i32> {
-    launch_frontend(arguments, false, None, true, None, true, 0)
+    launch_frontend(arguments, false, None, true, None, true, false)
 }
 
 pub fn system_restricted_gate_control_frontend(
@@ -897,7 +895,7 @@ pub fn system_restricted_gate_control_frontend(
         true,
         Some(Path::new(&descriptor)),
         false,
-        0,
+        false,
     )
 }
 
@@ -914,7 +912,7 @@ pub fn system_sentinel_frontend(
         true,
         None,
         false,
-        0,
+        false,
     )
 }
 
@@ -931,7 +929,7 @@ pub fn sentinel_frontend(
         false,
         None,
         false,
-        0,
+        false,
     )
 }
 
@@ -1000,7 +998,7 @@ fn launch_frontend(
     system_environment: bool,
     gate_control_descriptor: Option<&Path>,
     reduced_compiler: bool,
-    console_flags: u32,
+    detached_owner_probe: bool,
 ) -> io::Result<i32> {
     let original_watchdog = std::time::Instant::now() + std::time::Duration::from_secs(660);
     use super::compiler_authority::{qualification_premise, qualification_stage};
@@ -1013,7 +1011,7 @@ fn launch_frontend(
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DETACHED_PROCESS,
         DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
         InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
         ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
@@ -1130,6 +1128,13 @@ fn launch_frontend(
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        let mut automatic_desktop = [0_u16];
+        // Console detachment does not select the window station or desktop.
+        // Ask Windows to resolve those objects for the restricted caller
+        // instead of inheriting the launcher’s desktop through a null pointer.
+        if detached_owner_probe {
+            startup.StartupInfo.lpDesktop = automatic_desktop.as_mut_ptr();
+        }
         startup.StartupInfo.hStdInput = handles[0];
         startup.StartupInfo.hStdOutput = handles[1];
         startup.StartupInfo.hStdError = handles[2];
@@ -1178,7 +1183,11 @@ fn launch_frontend(
                 1,
                 CREATE_SUSPENDED
                     | EXTENDED_STARTUPINFO_PRESENT
-                    | console_flags
+                    | if detached_owner_probe {
+                        DETACHED_PROCESS
+                    } else {
+                        0
+                    }
                     | if system_environment {
                         CREATE_UNICODE_ENVIRONMENT
                     } else {
@@ -1279,15 +1288,27 @@ fn launch_frontend(
             // Fixed native scalar fields bound this diagnostic independently of
             // image paths or argv. A failed diagnostic write must not replace
             // the original held child's exit status.
-            let _ = writeln!(
-                io::stderr().lock(),
-                "native-frontend phase=inner-child-exited child-pid={} exit-code={} exit-code-hex=0x{:08x} restricted={} system-environment={}",
-                process.dwProcessId,
-                code,
-                code,
-                restrict,
-                system_environment,
-            );
+            let _ = if detached_owner_probe {
+                writeln!(
+                    io::stderr().lock(),
+                    "native-frontend phase=inner-child-exited child-pid={} exit-code={} exit-code-hex=0x{:08x} restricted={} system-environment={} detached-owner-probe=true",
+                    process.dwProcessId,
+                    code,
+                    code,
+                    restrict,
+                    system_environment,
+                )
+            } else {
+                writeln!(
+                    io::stderr().lock(),
+                    "native-frontend phase=inner-child-exited child-pid={} exit-code={} exit-code-hex=0x{:08x} restricted={} system-environment={}",
+                    process.dwProcessId,
+                    code,
+                    code,
+                    restrict,
+                    system_environment,
+                )
+            };
             if restrict && code == 0xc0000135 {
                 diagnose_restricted_dependencies(&restricted_owned);
             }

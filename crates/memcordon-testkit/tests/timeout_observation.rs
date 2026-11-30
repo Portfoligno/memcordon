@@ -10,6 +10,21 @@ fn fixture(name: &str) -> Command {
     command
 }
 
+#[cfg(windows)]
+#[test]
+fn suspended_child_resumes_in_its_outer_job_and_retires() {
+    let mut command = fixture("exits_with_original_error");
+    command.arg("--nocapture");
+    let output = memcordon_testkit::run_until_owned_windows_job_output_limit(
+        command,
+        std::time::Instant::now() + Duration::from_secs(5),
+        4096,
+    )
+    .unwrap();
+    assert_eq!(output.status.code(), Some(23));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("original stdout"));
+}
+
 #[test]
 fn timeout_distinguishes_an_exited_child_from_a_pending_callback() {
     let (release, gate) = mpsc::channel();
