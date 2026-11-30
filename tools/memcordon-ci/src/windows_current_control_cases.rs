@@ -252,15 +252,40 @@ fn run_held(
     let report = directory.join("result.json");
     let terminal = directory.join("terminal.json");
     write_new(&request, br#"{"format":"memcordon.workload-request","revision":1,"runtime":{"kind":"windows-sealed","profile":"windows-sealed-current-token-v1"},"requirements":[]}"#)?;
-    let budget = deadlines
-        .work
-        .saturating_duration_since(Instant::now())
-        .min(Duration::from_secs(90));
-    if budget.is_zero() {
+    let now = Instant::now();
+    let original_cutoff = deadlines.work.min(now + Duration::from_secs(90));
+    if original_cutoff <= now {
         return Err(CiError::Message(
             "original control-case deadline exhausted".into(),
         ));
     }
+    // The restricted actor gets a private executable directory and working directory.
+    // Keep the selected workload fixture and its containing directory untouched.
+    let probe_directory = if !after_release && !during_drain {
+        Some(
+            tempfile::Builder::new()
+                .prefix("owner-probe-")
+                .tempdir_in(std::path::absolute(&directory)?)?,
+        )
+    } else {
+        None
+    };
+    let probe_fixture = probe_directory
+        .as_ref()
+        .map(|owner| -> Result<_> {
+            let leaf = config.fixture.path.file_name().ok_or_else(|| {
+                CiError::Message("selected fixture has no executable leaf".into())
+            })?;
+            let path = owner.path().join(leaf);
+            let selected = crate::windows_native_files::hold_artifact(
+                &config.fixture.path,
+                Some(&config.fixture.sha256),
+                512 * 1024 * 1024,
+            )?;
+            write_new(&path, &selected.bytes)?;
+            Ok(path)
+        })
+        .transpose()?;
     let mut command = std::process::Command::new(&config.cli.path);
     use std::os::windows::ffi::OsStringExt;
     let frontend_environment = fixture_environment::entries()?
@@ -293,15 +318,16 @@ fn run_held(
         &directory.join("invocation.json"),
         &serde_json::to_vec(&invocation)?,
     )?;
-    let original_cutoff = deadlines.work.min(Instant::now() + budget);
     let callback_directory = directory.clone();
-    let probe_fixture = config.fixture.path.clone();
     let drain_config = config.clone();
     let prior_directory = directory
         .parent()
         .ok_or_else(|| CiError::Message("current control parent absent".into()))?
         .join("held-before-release");
-    let output = memcordon_testkit::run_with_deadline_owned_spawn_with_io_output_limit(command, budget, 4 * 1024 * 1024, |mut command| command.spawn(), move |frontend_pid, _, _| {
+    let output = memcordon_testkit::run_until_owned_spawn_with_io_output_limit_outcome(command, original_cutoff, 4 * 1024 * 1024, |mut command| command.spawn(), move |frontend_pid, _, _| {
+        use memcordon_testkit::OwnedCallbackOutcome;
+        let mut application_error = None;
+        let control = (|| -> io::Result<()> {
         let frontend = HeldProcess::open(frontend_pid)?;
         let frontend_identity = frontend.identity(frontend_pid)?;
         let accepted=loop {
@@ -387,15 +413,18 @@ fn run_held(
                 std::thread::sleep(Duration::from_millis(5));
             }
         } else if !during_drain {
-        let mut original_token_command=std::process::Command::new(&probe_fixture);
+        application_error = (|| -> io::Result<()> {
+        let probe_fixture = probe_fixture.as_ref().ok_or_else(|| io::Error::other("owned probe image absent"))?;
+        let probe_directory = probe_fixture.parent().ok_or_else(|| io::Error::other("owned probe directory absent"))?;
+        let mut original_token_command=std::process::Command::new(probe_fixture);
         let probe_environment=fixture_environment::entries()?;
         original_token_command.env_clear();for entry in &probe_environment {if entry.name.first()!=Some(&u16::from(b'=')){original_token_command.env(std::ffi::OsString::from_wide(&entry.name),std::ffi::OsString::from_wide(&entry.value));}}
-        original_token_command.args(["consumer-readiness-windows","token-snapshot"]).stdin(std::process::Stdio::null());
+        original_token_command.current_dir(probe_directory).args(["consumer-readiness-windows","token-snapshot"]).stdin(std::process::Stdio::null());
         let token_output=memcordon_testkit::run_with_deadline_output_limit(&mut original_token_command,original_cutoff.saturating_duration_since(Instant::now()),64*1024).map_err(|error|io::Error::other(error.to_string()))?;
         let original_token:serde_json::Value=serde_json::from_slice(&token_output.stdout).map_err(io::Error::other)?;
         if !token_output.status.success()||!token_output.stderr.is_empty()||original_token["restricted"]!=false{return Err(io::Error::other("original ordinary caller token probe failed or was restricted"));}
         let caller_sid:Vec<u8>=serde_json::from_value(original_token["user_sid"].clone()).map_err(io::Error::other)?;
-        crate::windows_consumer_readiness::native::prepare_owned_probe_image(&probe_fixture,&caller_sid).map_err(io::Error::other)?;
+        crate::windows_consumer_readiness::native::prepare_owned_probe_image(probe_fixture,&caller_sid).map_err(io::Error::other)?;
         for scenario in ["foreign-inspect","foreign-cancel","foreign-recover"] {
             let challenge=crate::windows_causal_acceptance::sha256(format!("memcordon.current-owner-probe\0{}\0{scenario}",prepared.nonce).as_bytes());
             let request=match scenario {
@@ -403,16 +432,29 @@ fn run_held(
                 "foreign-cancel"=>WindowsProviderRequestV4::Cancel {schema_version:memcordon_core::WINDOWS_CURRENT_PUBLIC_PROTOCOL_VERSION,attempt_id:prepared.attempt_id.clone(),nonce:prepared.nonce.clone(),request_sha256:prepared.request_sha256.clone(),signal:2},
                 _=>WindowsProviderRequestV4::RecoverAttempt {schema_version:memcordon_core::WINDOWS_CURRENT_PUBLIC_PROTOCOL_VERSION,attempt_id:prepared.attempt_id.clone(),nonce:prepared.nonce.clone(),request_sha256:prepared.request_sha256.clone(),challenge},
             };
-            let mut command=std::process::Command::new(&probe_fixture);
+            let mut command=std::process::Command::new(probe_fixture);
+            command.current_dir(probe_directory);
             command.env_clear();for entry in &probe_environment {if entry.name.first()!=Some(&u16::from(b'=')){command.env(std::ffi::OsString::from_wide(&entry.name),std::ffi::OsString::from_wide(&entry.value));}}
-            command.args(["consumer-readiness-windows","restricted-frontend"]).arg(&probe_fixture).args(["consumer-readiness-windows","owner-request-probe"]).arg(serde_json::to_string(&request).map_err(io::Error::other)?).stdin(std::process::Stdio::null());
+            command.args(["consumer-readiness-windows","restricted-frontend"]).arg(probe_fixture).args(["consumer-readiness-windows","owner-request-probe"]).arg(serde_json::to_string(&request).map_err(io::Error::other)?).stdin(std::process::Stdio::null());
             let argv=command.get_args().map(|arg|arg.encode_wide().collect::<Vec<_>>()).collect::<Vec<_>>();
             let before=target.wait()?;
             let remaining=original_cutoff.saturating_duration_since(Instant::now());
             if remaining.is_zero(){return Err(io::Error::other("original foreign-probe cutoff exhausted"));}
-            let output=memcordon_testkit::run_with_deadline_output_limit(&mut command,remaining,256*1024).map_err(|error|io::Error::other(error.to_string()))?;
+            let output=memcordon_testkit::run_with_deadline_output_limit(&mut command,remaining,256*1024)
+                .map_err(|error| io::Error::other(format!("{scenario} probe command failed: {error}")))?;
             let after=target.wait()?;
-            if !output.status.success()||!output.stderr.is_empty()||before!=windows_sys::Win32::Foundation::WAIT_TIMEOUT||after!=windows_sys::Win32::Foundation::WAIT_TIMEOUT{return Err(io::Error::other("foreign actor failed or changed original held target"));}
+            if !output.status.success() || !output.stderr.is_empty()
+                || before != windows_sys::Win32::Foundation::WAIT_TIMEOUT
+                || after != windows_sys::Win32::Foundation::WAIT_TIMEOUT
+            {
+                return Err(io::Error::other(format!(
+                    "{scenario} probe failed; status={}; before={before}; after={after}; elapsed-ms={}; stderr={:?}; stdout={:?}",
+                    output.status,
+                    output.elapsed.as_millis(),
+                    crate::command::bounded_excerpt(&output.stderr),
+                    crate::command::bounded_excerpt(&output.stdout),
+                )));
+            }
             let probe:serde_json::Value=serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
             if probe["token"]["restricted"]!=true||probe["request"]!=serde_json::to_value(&request).map_err(io::Error::other)?{return Err(io::Error::other("foreign actor did not use its actual restricted token and original attempt operands"));}
             if let Some(bytes)=probe["response_bytes"].as_array(){
@@ -434,13 +476,19 @@ fn run_held(
         let after_probe=target.wait()?;
         if probe_delivery.is_some() || !matches!(probe_response,memcordon_core::WindowsProviderResponseV4::RecoveryAttemptUnavailable { .. }) || before_probe != windows_sys::Win32::Foundation::WAIT_TIMEOUT || after_probe != windows_sys::Win32::Foundation::WAIT_TIMEOUT { return Err(io::Error::other("substituted request gained authority or changed original held target")); }
         write_new(&callback_directory.join("request-substitution-probe.json"),&serde_json::to_vec(&serde_json::json!({"format":"memcordon.windows-current-owner-probe","revision":1,"scenario":"request-substitution","request":probe_request,"response":probe_response,"delivery":probe_delivery,"target":target_identity,"target_wait_before":before_probe,"target_wait_after":after_probe,"substituted_launch_sha256":substitution_sha256})).map_err(io::Error::other)?).map_err(io::Error::other)?;
+        Ok(())
+        })().err();
         }
         let cancellation = WindowsProviderRequestV4::Cancel { schema_version:memcordon_core::WINDOWS_CURRENT_PUBLIC_PROTOCOL_VERSION,attempt_id:prepared.attempt_id.clone(),nonce:prepared.nonce.clone(),request_sha256:prepared.request_sha256.clone(),signal:2 };
         let cancellation_bytes = serde_json::to_vec(&cancellation).map_err(io::Error::other)?;
+        let publication = observation_directory.join(format!("{}.cancel.json",prepared.attempt_id));
+        if application_error.is_some() {
+            // Preserve the live frontend to consume and acknowledge the provider terminal.
+            return write_new(&publication, &cancellation_bytes).map_err(io::Error::other);
+        }
         let before_cancel=if during_drain {drain::run(&drain_config,deadlines,&prepared,&observation_directory,&callback_directory,original_cutoff).map_err(io::Error::other)?} else {target.wait()?};
         if !during_drain {
         write_new(&callback_directory.join("cancel.json"), &cancellation_bytes).map_err(io::Error::other)?;
-        let publication = observation_directory.join(format!("{}.cancel.json",prepared.attempt_id));
         write_new(&publication, &cancellation_bytes).map_err(io::Error::other)?;
         }
         let mut target_wait = target.wait()?;
@@ -451,6 +499,15 @@ fn run_held(
         }
         write_new(&callback_directory.join("native.json"), &serde_json::to_vec(&serde_json::json!({"format":"memcordon.windows-current-control-native","revision":1,"frontend":frontend_identity,"target":target_identity,"target_wait_before_cancel":before_cancel,"target_wait_after_cancel":target_wait,"prepared_sha256":prepared.canonical_sha256().map_err(io::Error::other)?,"cancel_sha256":crate::windows_causal_acceptance::sha256(&cancellation_bytes)})).map_err(io::Error::other)?).map_err(io::Error::other)?;
         Ok(())
+        })();
+        match (application_error, control) {
+            (None, Ok(())) => OwnedCallbackOutcome::Completed,
+            (None, Err(error)) => OwnedCallbackOutcome::Abort(error),
+            (Some(error), Ok(())) => OwnedCallbackOutcome::ApplicationEnded(error),
+            (Some(error), Err(cleanup)) => OwnedCallbackOutcome::Abort(io::Error::other(format!(
+                "{error}; bound cancellation failed: {cleanup}"
+            ))),
+        }
     }).map_err(|error|current_command_evidence::into_ci_error(&directory,error,4*1024*1024))?;
     write_new(&directory.join("stdout.bin"), &output.stdout)?;
     write_new(&directory.join("stderr.bin"), &output.stderr)?;

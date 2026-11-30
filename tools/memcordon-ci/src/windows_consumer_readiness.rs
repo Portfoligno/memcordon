@@ -5528,10 +5528,12 @@ pub(crate) mod native {
 
     pub(crate) fn prepare_owned_probe_image(path: &Path, caller_sid: &[u8]) -> Result<()> {
         let sid = sid_text(caller_sid)?;
-        set_directory_acl(
-            path,
-            &format!("D:P(A;;GA;;;{sid})(A;;GRGX;;;RC)(A;;GA;;;SY)"),
-        )
+        let directory = path
+            .parent()
+            .ok_or_else(|| CiError::Message("owned probe directory absent".into()))?;
+        let acl = format!("D:P(A;;GA;;;{sid})(A;;GRGX;;;RC)(A;;GA;;;SY)");
+        set_directory_acl(directory, &acl)?;
+        set_directory_acl(path, &acl)
     }
 
     #[allow(unsafe_code)] // Native ACL installation/readback only on explicitly owned paths.
