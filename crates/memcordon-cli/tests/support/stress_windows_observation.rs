@@ -31,6 +31,8 @@ pub enum Stop {
         native_code: Option<i32>,
     },
     #[cfg(windows)]
+    CandidateMismatch(&'static str),
+    #[cfg(windows)]
     ObserverBusy,
     #[cfg(windows)]
     ObserverPending,
@@ -64,6 +66,8 @@ pub struct Observation {
     pub discovery_passes: u8,
     pub stop: Option<Stop>,
     #[cfg(windows)]
+    pub fixture_rejection: Option<Stop>,
+    #[cfg(windows)]
     pub observer_state: ObserverState,
     #[cfg(windows)]
     pub setup_micros: u128,
@@ -81,6 +85,8 @@ impl Default for Observation {
             observed_at_ms: None,
             discovery_passes: 0,
             stop: None,
+            #[cfg(windows)]
+            fixture_rejection: None,
             #[cfg(windows)]
             observer_state: ObserverState::NotStarted,
             #[cfg(windows)]
@@ -167,7 +173,7 @@ mod native {
         process::{Child, Command},
         sync::{
             Arc, Mutex, OnceLock,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
             mpsc,
         },
         time::Duration,
@@ -382,11 +388,50 @@ mod native {
         })?;
         same_path(&units, expected, cutoff)
     }
+    fn bind_candidate(
+        pid: u32,
+        cli: Identity,
+        expected: &[u16],
+        cutoff: Instant,
+    ) -> Result<Held, Stop> {
+        let handle = guarded_query(cutoff, || {
+            // SAFETY: query-only reference; native image/birth/parent follow.
+            let raw = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            };
+            if raw.is_null() {
+                Err(unavailable("OpenProcess(fixture candidate)"))
+            } else {
+                Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+            }
+        })?;
+        let identity = identity(handle.as_raw_handle(), cutoff)?;
+        let held = Held { identity, handle };
+        if held.identity.pid != pid {
+            return Err(Stop::CandidateMismatch("pid"));
+        }
+        if held.identity.birth < cli.birth {
+            return Err(Stop::CandidateMismatch("creation time"));
+        }
+        if parent(&held, cutoff)? != cli.pid {
+            return Err(Stop::CandidateMismatch("parent pid"));
+        }
+        if !image(&held, expected, cutoff)? {
+            return Err(Stop::CandidateMismatch("image path"));
+        }
+        Ok(held)
+    }
+
     fn discover(
         cli: &Held,
         fixture: &Path,
         cutoff: Instant,
         observation: &mut Observation,
+        publisher: &Samples,
     ) -> Result<Option<Held>, Stop> {
         let expected: Vec<_> = fixture.as_os_str().encode_wide().collect();
         let name: Vec<_> = fixture
@@ -445,30 +490,15 @@ mod native {
             {
                 continue;
             }
-            let handle = guarded_query(cutoff, || {
-                // SAFETY: query-only reference; native image/birth/parent follow.
-                let raw = unsafe {
-                    OpenProcess(
-                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                        0,
-                        entry.th32ProcessID,
-                    )
-                };
-                if raw.is_null() {
-                    Err(unavailable("OpenProcess(fixture candidate)"))
-                } else {
-                    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+            let held = match bind_candidate(entry.th32ProcessID, cli.identity, &expected, cutoff) {
+                Ok(held) => held,
+                Err(Stop::Deadline) => return Err(Stop::Deadline),
+                Err(reason) => {
+                    observation.fixture_rejection = Some(reason);
+                    publisher.rejected.publish(observation, cutoff);
+                    continue;
                 }
-            })?;
-            let identity = identity(handle.as_raw_handle(), cutoff)?;
-            let held = Held { identity, handle };
-            if held.identity.pid != entry.th32ProcessID
-                || held.identity.birth < cli.identity.birth
-                || parent(&held, cutoff)? != cli.identity.pid
-                || !image(&held, &expected, cutoff)?
-            {
-                return Err(Stop::IdentityMismatch);
-            }
+            };
             if selected.is_some() {
                 return Err(Stop::Ambiguous);
             }
@@ -493,7 +523,10 @@ mod native {
             }
             if target.is_none() && observation.discovery_passes < 8 {
                 observation.discovery_passes += 1;
-                target = discover(&cli, fixture, cutoff, observation)?;
+                publisher
+                    .discovery_passes
+                    .store(observation.discovery_passes, Ordering::Release);
+                target = discover(&cli, fixture, cutoff, observation, publisher)?;
             }
             if let Some(target) = &target {
                 let process = sample(target, cutoff)?;
@@ -568,6 +601,8 @@ mod native {
         live: Published,
         exited: Published,
         stopped: Published,
+        rejected: Published,
+        discovery_passes: AtomicU8,
         references_closed: AtomicBool,
         duplication_micros: AtomicU64,
     }
@@ -634,6 +669,13 @@ mod native {
                 value.stop = stopped.stop;
                 value.cli_status = stopped.cli_status;
             }
+            value.discovery_passes = samples.discovery_passes.load(Ordering::Acquire);
+            if value.fixture_rejection.is_none() {
+                value.fixture_rejection = samples
+                    .rejected
+                    .get()
+                    .and_then(|sample| sample.fixture_rejection);
+            }
             let closed = samples.references_closed.load(Ordering::Acquire);
             value.observer_state = if closed {
                 ObserverState::QueryReferencesClosed
@@ -681,7 +723,13 @@ mod native {
                     after_bind();
                     Ok(())
                 })?;
-                observe(cli, fixture, cutoff, started, &mut value, samples)
+                let fixture = guarded_query(cutoff, || {
+                    std::path::absolute(fixture).map_err(|error| Stop::QueryUnavailable {
+                        operation: "resolve expected fixture path",
+                        native_code: error.raw_os_error(),
+                    })
+                })?;
+                observe(cli, &fixture, cutoff, started, &mut value, samples)
             })();
             value.stop = Some(work.err().unwrap_or(Stop::ObservationCaptured));
             samples.publish(&value, cutoff);

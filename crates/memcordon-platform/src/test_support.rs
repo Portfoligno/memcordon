@@ -3693,7 +3693,7 @@ impl OuterTestBoundary {
                 let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
                 if !thread.is_null() {
                     // SAFETY: the handle has suspend/resume access and is closed below.
-                    if unsafe { ResumeThread(thread) } != u32::MAX {
+                    if unsafe { ResumeThread(thread) } == 1 {
                         found = true;
                     }
                     unsafe { windows_sys::Win32::Foundation::CloseHandle(thread) };

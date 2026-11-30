@@ -1089,6 +1089,8 @@ fn observe_deadline_child(
         thread::sleep(Duration::from_millis(5));
     };
 
+    // The status is already saved. Release our process reference before Job accounting.
+    drop(child);
     // A direct child may have exited while a descendant still owns inherited pipes. Empty the
     // independent outer boundary before joining readers so that such a defect cannot hang tests.
     if let Err(error) = boundary.terminate() {

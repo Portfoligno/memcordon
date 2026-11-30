@@ -286,7 +286,7 @@ pub fn run_attempt(
                     let _ = console.wait(bounded_wait(context, started, policy.limit_grace));
                 }
                 let cleanup = job.force_cleanup(
-                    &process,
+                    &mut process,
                     LIMIT_TERMINATION_STATUS,
                     context.clamp_deadline(started, Duration::from_secs(5)),
                 );
@@ -302,26 +302,26 @@ pub fn run_attempt(
                             millis(grace_started.elapsed())
                         ),
                     },
-                    child_after_termination: process.exit_status().ok(),
+                    child_after_termination: process.exit_status(),
                     cleanup,
                 };
             }
         }
         if let Some(error) = drain_error {
             let cleanup = job.force_cleanup(
-                &process,
+                &mut process,
                 INTERRUPT_TERMINATION_STATUS,
                 context.clamp_deadline(started, Duration::from_secs(5)),
             );
             break RunOutcome::MonitorFailed {
                 error: format!("completion-port drain failed: {error}"),
-                child_after_termination: process.exit_status().ok(),
+                child_after_termination: process.exit_status(),
                 cleanup,
             };
         }
-        // SAFETY: the process handle remains owned by `process`.
-        let wait = unsafe { WaitForSingleObject(process.process, 0) };
+        let wait = process.wait(0);
         if wait == WAIT_OBJECT_0 {
+            process.release_exited();
             if let Some(deadline) = policy.deadline {
                 let active_duration = context
                     .supervision_deadline_remaining
@@ -329,7 +329,7 @@ pub fn run_attempt(
                 if authorized.elapsed() >= active_duration {
                     let observed = authorized.elapsed();
                     let cleanup = job.force_cleanup(
-                        &process,
+                        &mut process,
                         INTERRUPT_TERMINATION_STATUS,
                         context.clamp_deadline(started, Duration::from_secs(5)),
                     );
@@ -352,7 +352,7 @@ pub fn run_attempt(
                                 "deadline evidence is inconsistent",
                             )
                         })?,
-                        child_after_termination: process.exit_status().ok(),
+                        child_after_termination: process.exit_status(),
                         peak: policy.memory.map(|_| ByteSize::from_bytes(peak)),
                         cleanup,
                     };
@@ -367,7 +367,7 @@ pub fn run_attempt(
                 Ok(empty) => empty,
                 Err(error) => {
                     let mut cleanup = job.force_cleanup(
-                        &process,
+                        &mut process,
                         INTERRUPT_TERMINATION_STATUS,
                         context.clamp_deadline(started, Duration::from_secs(5)),
                     );
@@ -401,7 +401,7 @@ pub fn run_attempt(
             };
             if grace_expired {
                 let cleanup = job.force_cleanup(
-                    &process,
+                    &mut process,
                     INTERRUPT_TERMINATION_STATUS,
                     context.clamp_deadline(started, Duration::from_secs(5)),
                 );
@@ -416,13 +416,13 @@ pub fn run_attempt(
         if wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT {
             let error = io::Error::last_os_error();
             let cleanup = job.force_cleanup(
-                &process,
+                &mut process,
                 INTERRUPT_TERMINATION_STATUS,
                 context.clamp_deadline(started, Duration::from_secs(5)),
             );
             break RunOutcome::MonitorFailed {
                 error: format!("direct process wait failed: {error}"),
-                child_after_termination: process.exit_status().ok(),
+                child_after_termination: process.exit_status(),
                 cleanup,
             };
         }
@@ -436,7 +436,7 @@ pub fn run_attempt(
                 let _ = console.wait(bounded_wait(context, started, policy.signal_grace));
             }
             let cleanup = job.force_cleanup(
-                &process,
+                &mut process,
                 INTERRUPT_TERMINATION_STATUS,
                 context.clamp_deadline(started, Duration::from_secs(5)),
             );
@@ -444,7 +444,7 @@ pub fn run_attempt(
                 signal: Interruption {
                     signal: if event == CTRL_CLOSE_EVENT { 15 } else { 2 },
                 },
-                child_after_termination: process.exit_status().ok(),
+                child_after_termination: process.exit_status(),
                 cleanup,
             };
         }
@@ -469,7 +469,7 @@ pub fn run_attempt(
                     let _ = console.wait(bounded_wait(context, started, policy.limit_grace));
                 }
                 let cleanup = job.force_cleanup(
-                    &process,
+                    &mut process,
                     LIMIT_TERMINATION_STATUS,
                     context.clamp_deadline(started, Duration::from_secs(5)),
                 );
@@ -485,7 +485,7 @@ pub fn run_attempt(
                             millis(grace_started.elapsed())
                         ),
                     },
-                    child_after_termination: process.exit_status().ok(),
+                    child_after_termination: process.exit_status(),
                     cleanup,
                 };
             }
@@ -498,13 +498,13 @@ pub fn run_attempt(
             }
             Err(error) => {
                 let cleanup = job.force_cleanup(
-                    &process,
+                    &mut process,
                     INTERRUPT_TERMINATION_STATUS,
                     context.clamp_deadline(started, Duration::from_secs(5)),
                 );
                 break RunOutcome::MonitorFailed {
                     error: format!("completion-port monitoring failed: {error}"),
-                    child_after_termination: process.exit_status().ok(),
+                    child_after_termination: process.exit_status(),
                     cleanup,
                 };
             }
@@ -522,7 +522,7 @@ pub fn run_attempt(
                     let _ = console.wait(bounded_wait(context, started, policy.limit_grace));
                 }
                 let cleanup = job.force_cleanup(
-                    &process,
+                    &mut process,
                     INTERRUPT_TERMINATION_STATUS,
                     context.clamp_deadline(started, Duration::from_secs(5)),
                 );
@@ -546,7 +546,7 @@ pub fn run_attempt(
                             "deadline evidence is inconsistent",
                         )
                     })?,
-                    child_after_termination: process.exit_status().ok(),
+                    child_after_termination: process.exit_status(),
                     peak: policy.memory.map(|_| ByteSize::from_bytes(peak)),
                     cleanup,
                 };
@@ -819,7 +819,7 @@ impl Job {
 
     fn force_cleanup(
         &self,
-        process: &SuspendedProcess,
+        process: &mut SuspendedProcess,
         status: u32,
         deadline: Instant,
     ) -> CleanupSummary {
@@ -832,15 +832,16 @@ impl Job {
                 .errors
                 .push(cleanup_error("TerminateJobObject", error));
         }
-        // SAFETY: process handle remains live.
         let timeout = u32::try_from(
             deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis(),
         )
         .unwrap_or(u32::MAX - 1);
-        let waited = unsafe { WaitForSingleObject(process.process, timeout) } == WAIT_OBJECT_0;
-        summary.direct_child_reaped = waited;
+        summary.direct_child_reaped = process.wait(timeout) == WAIT_OBJECT_0;
+        if summary.direct_child_reaped {
+            process.release_exited();
+        }
         summary.workload_empty = Some(self.wait_empty(deadline).unwrap_or(false));
         summary
     }
@@ -863,6 +864,7 @@ struct SuspendedProcess {
     process: HANDLE,
     thread: HANDLE,
     id: u32,
+    retired_status: Option<u32>,
 }
 
 impl SuspendedProcess {
@@ -909,15 +911,18 @@ impl SuspendedProcess {
             process: process.hProcess,
             thread: process.hThread,
             id: process.dwProcessId,
+            retired_status: None,
         })
     }
 
     fn resume(&mut self) -> io::Result<()> {
         // SAFETY: primary thread is live and suspended exactly once at this point.
-        if unsafe { ResumeThread(self.thread) } == u32::MAX {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+        match unsafe { ResumeThread(self.thread) } {
+            1 => Ok(()),
+            u32::MAX => Err(io::Error::last_os_error()),
+            count => Err(io::Error::other(format!(
+                "unexpected primary thread suspend count {count}"
+            ))),
         }
     }
 
@@ -929,24 +934,47 @@ impl SuspendedProcess {
         }
     }
 
-    fn exit_status(&self) -> io::Result<ChildTermination> {
-        let mut status = 0_u32;
-        // SAFETY: status is writable and process handle remains live.
-        if unsafe { GetExitCodeProcess(self.process, &mut status) } == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(ChildTermination::WindowsStatus { status })
+    fn wait(&self, timeout: u32) -> u32 {
+        if self.process.is_null() {
+            return WAIT_OBJECT_0;
+        }
+        // SAFETY: the process handle is still owned.
+        unsafe { WaitForSingleObject(self.process, timeout) }
+    }
+
+    fn release_exited(&mut self) {
+        if !self.process.is_null() {
+            let mut status = 0;
+            // SAFETY: status is writable and the signaled process handle is still owned.
+            if unsafe { GetExitCodeProcess(self.process, &mut status) } != 0 {
+                self.retired_status = Some(status);
+            }
+            // Job accounting can lag direct exit while process references remain.
+            self.close_handles();
+        }
+    }
+
+    fn exit_status(&self) -> Option<ChildTermination> {
+        self.retired_status
+            .map(|status| ChildTermination::WindowsStatus { status })
+    }
+
+    fn close_handles(&mut self) {
+        if !self.process.is_null() {
+            // SAFETY: both handles are uniquely owned and closed exactly once.
+            unsafe {
+                CloseHandle(self.thread);
+                CloseHandle(self.process);
+            }
+            self.thread = ptr::null_mut();
+            self.process = ptr::null_mut();
         }
     }
 }
 
 impl Drop for SuspendedProcess {
     fn drop(&mut self) {
-        // SAFETY: handles are uniquely owned and closed exactly once.
-        unsafe {
-            CloseHandle(self.thread);
-            CloseHandle(self.process);
-        }
+        self.close_handles();
     }
 }
 
@@ -1158,4 +1186,31 @@ pub(crate) fn test_zero_notification_outweighs_stale_accounting() -> io::Result<
 pub(crate) fn test_nonempty_accounting_requires_cleanup_without_zero_notification()
 -> io::Result<bool> {
     job_empty_after_completion(false, || Ok(1)).map(|empty| !empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exited_process_releases_handles_before_job_accounting() -> io::Result<()> {
+        let job = Job::create()?;
+        job.configure(None)?;
+        let command = CommandSpec::new("ping.exe").args(["-n", "1", "127.0.0.1"]);
+        let mut process = SuspendedProcess::create(&command)?;
+        assign_then_resume(&job, &mut process)?;
+        assert_eq!(process.wait(5_000), WAIT_OBJECT_0);
+
+        assert_eq!(process.exit_status(), None);
+        process.release_exited();
+        assert!(process.process.is_null());
+        assert!(process.thread.is_null());
+        assert_eq!(process.wait(0), WAIT_OBJECT_0);
+        assert_eq!(
+            process.exit_status(),
+            Some(ChildTermination::WindowsStatus { status: 0 })
+        );
+        assert!(job.wait_empty(Instant::now() + Duration::from_secs(5))?);
+        Ok(())
+    }
 }
