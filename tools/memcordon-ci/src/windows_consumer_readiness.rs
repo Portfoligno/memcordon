@@ -2271,6 +2271,21 @@ mod overlap_population_tests {
 }
 
 #[cfg(windows)]
+pub(crate) fn live_started_pid(bytes: &[u8], challenge: &[u8]) -> Result<Option<u32>> {
+    match live_events(bytes)?.first() {
+        None => Ok(None),
+        Some(event)
+            if event.stage == "started" && event.ordinal.is_none() && event.value == challenge =>
+        {
+            Ok(Some(event.pid))
+        }
+        Some(_) => Err(CiError::Message(
+            "loss transcript does not start with the original fixture challenge".into(),
+        )),
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn live_demand_child(
     bytes: &[u8],
     root_pid: u32,

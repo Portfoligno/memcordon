@@ -27,6 +27,8 @@ pub mod toolchain_command;
 pub mod winsock_registry;
 
 pub const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
+#[cfg(windows)]
+pub const HELD_DEMAND_ABORT_FILE: &str = "held-demand-abort.bin";
 pub const DESCRIPTOR_REVISION: u32 = 2;
 pub const MAX_STREAM_BYTES: usize = stream_bytes::MAX_STREAM_BYTES;
 pub const CHURN_CREATIONS: u32 = 4096;

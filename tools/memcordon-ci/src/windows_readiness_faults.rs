@@ -309,6 +309,7 @@ mod native {
     use memcordon_core::{
         WindowsGuardianAttemptObservation, WindowsProcessIdentityV1, WindowsWorkerThreadIdentityV1,
     };
+    use memcordon_testkit::OwnedCallbackOutcome;
     use std::ffi::OsString;
     use std::fs::{self, OpenOptions};
     use std::io::{self, Write};
@@ -635,6 +636,55 @@ mod native {
         terminal_authority_json: String,
     }
 
+    fn run_held_demand(
+        command: std::process::Command,
+        cutoff: Instant,
+        gate: OwnedHandle,
+        abort: PathBuf,
+        challenge: Vec<u8>,
+        callback: impl FnOnce(u32, &mut dyn FnMut() -> io::Result<()>) -> io::Result<()>
+        + Send
+        + 'static,
+    ) -> std::result::Result<memcordon_testkit::ObservedOutput, memcordon_testkit::ProcessTestError>
+    {
+        memcordon_testkit::run_until_owned_spawn_with_io_output_limit_outcome(
+            command,
+            cutoff,
+            4 * 1024 * 1024,
+            |mut command| command.spawn(),
+            move |pid, _, _| {
+                let mut released = false;
+                let result = callback(pid, &mut || {
+                    signal(&gate)?;
+                    released = true;
+                    Ok(())
+                });
+                match result {
+                    Ok(()) => OwnedCallbackOutcome::Completed,
+                    Err(error) if released => OwnedCallbackOutcome::Abort(error),
+                    Err(error) => {
+                        // End the fixture before it starts the demand workload. Keep
+                        // the original frontend alive for terminal delivery and ACK.
+                        let cleanup = (|| -> io::Result<()> {
+                            OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&abort)?
+                                .write_all(&challenge)?;
+                            signal(&gate)
+                        })();
+                        match cleanup {
+                            Ok(()) => OwnedCallbackOutcome::ApplicationEnded(error),
+                            Err(cleanup) => OwnedCallbackOutcome::Abort(io::Error::other(format!(
+                                "{error}; held demand abort failed: {cleanup}"
+                            ))),
+                        }
+                    }
+                }
+            },
+        )
+    }
+
     pub fn run(
         config: &crate::windows_installed_cases::InstalledWindowsPayload,
         input_path: &Path,
@@ -833,14 +883,22 @@ mod native {
         let report_for_callback = report.clone();
         let scenario = record.key.scenario.clone();
         let expected_provider = config.provider.clone();
-        let budget = deadlines.work_budget(Duration::from_secs(120))?;
-        let output = memcordon_testkit::run_with_deadline_owned_spawn_with_io_output_limit(
+        let cutoff = deadlines
+            .work
+            .min(Instant::now() + Duration::from_secs(120));
+        let abort = input
+            .descriptor
+            .output_root
+            .join(descriptor::HELD_DEMAND_ABORT_FILE);
+        let challenge = input.descriptor.challenge.clone();
+        let output = run_held_demand(
             command,
-            budget,
-            4 * 1024 * 1024,
-            |mut command| command.spawn(),
-            move |spawned_pid, _, _| {
-                let deadline = deadlines.work.min(Instant::now() + Duration::from_secs(60));
+            cutoff,
+            gate,
+            abort,
+            challenge.clone(),
+            move |spawned_pid, release| {
+                let deadline = cutoff.min(Instant::now() + Duration::from_secs(60));
                 let wrapped_wrapper = if wrapped_frontend {
                     let wrapper =
                         match memcordon_testkit::windows_process_candidate_for_image_until(
@@ -875,20 +933,30 @@ mod native {
                         Ok::<(u32, u64), io::Error>((wrapper.identity.pid, birth))
                     })
                     .transpose()?;
-                loop {
-                    let held =
-                        memcordon_testkit::windows_processes_for_image_until(&fixture, deadline)?;
-                    let has_workload = held.iter().any(|process| {
-                        wrapped_wrapper_id.is_none_or(|(wrapper_pid, wrapper_birth)| {
-                            process.identity.pid != wrapper_pid
-                                || process.identity.birth != u128::from(wrapper_birth)
-                        })
-                    });
-                    if transcript.is_file() && has_workload {
-                        *captured_family
-                            .lock()
-                            .map_err(|_| io::Error::other("loss ownership poisoned"))? = held;
-                        break;
+                let root = loop {
+                    if transcript.try_exists()? {
+                        let bytes =
+                            read(&transcript, 16 * 1024 * 1024).map_err(io::Error::other)?;
+                        if let Some(pid) =
+                            crate::windows_consumer_readiness::live_started_pid(&bytes, &challenge)
+                                .map_err(io::Error::other)?
+                            && let memcordon_testkit::WindowsProcessCandidate::Held(root) =
+                                memcordon_testkit::windows_process_candidate_for_image_until(
+                                    &fixture, pid, deadline,
+                                )?
+                        {
+                            let birth =
+                                u64::try_from(root.identity.birth).map_err(io::Error::other)?;
+                            if birth == 0
+                                || wrapped_wrapper_id == Some((pid, birth))
+                                || root.has_exited()?
+                            {
+                                return Err(io::Error::other(
+                                    "started loss fixture does not name a live workload root",
+                                ));
+                            }
+                            break root;
+                        }
                     }
                     if Instant::now() >= deadline {
                         return Err(io::Error::other(
@@ -896,32 +964,55 @@ mod native {
                         ));
                     }
                     std::thread::sleep(Duration::from_millis(10));
-                }
+                };
                 let guardian = baseline.hold_new_guardian().map_err(io::Error::other)?;
-                let query_budget = deadlines
-                    .work_budget(Duration::from_secs(30))
-                    .map_err(io::Error::other)?;
-                let mut query = CommandSpec::new(&cli, &cwd, query_budget)
+                // The fixture can publish "started" after ResumeThread but
+                // before the provider durably marks the same target released.
+                let query_cutoff = cutoff.min(Instant::now() + Duration::from_secs(30));
+                let (qpc_cutoff, frequency) =
+                    memcordon_testkit::windows_native_work_cutoff(query_cutoff)?;
+                let query_budget = query_cutoff.saturating_duration_since(Instant::now());
+                let query = CommandSpec::new(&cli, &cwd, query_budget)
                     .args([
                         OsString::from("__observe-windows-guardian"),
                         guardian.identity.process_id.to_string().into(),
                         guardian.identity.creation_time_100ns.to_string().into(),
+                        root.identity.pid.to_string().into(),
+                        root.identity.birth.to_string().into(),
+                        qpc_cutoff.to_string().into(),
+                        frequency.to_string().into(),
                     ])
                     .materialize()
                     .map_err(io::Error::other)?;
-                let output = memcordon_testkit::run_with_deadline_output_limit(
-                    &mut query,
-                    query_budget,
+                let output = memcordon_testkit::run_until_owned_spawn_after_output_limit(
+                    query,
+                    query_cutoff,
                     WindowsGuardianAttemptObservation::MAX_FRAME_BYTES,
+                    |mut command| memcordon_testkit::spawn_command(&mut command),
+                    |_| Ok(()),
                 )
-                .map_err(io::Error::other)?;
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "loss live association query for guardian {:?}: {error}",
+                        guardian.identity
+                    ))
+                })?;
                 if !output.status.success() {
-                    return Err(io::Error::other(
-                        "loss attempt live association query failed",
-                    ));
+                    let stdout = &output.stdout[..output.stdout.len().min(256)];
+                    let stderr = &output.stderr[..output.stderr.len().min(512)];
+                    return Err(io::Error::other(format!(
+                        "loss live association query failed; guardian={:?}; status={}; stderr-bytes={}; stderr-prefix={:?}; stdout-bytes={}; stdout-prefix={:?}",
+                        guardian.identity,
+                        output.status,
+                        output.stderr.len(),
+                        String::from_utf8_lossy(stderr),
+                        output.stdout.len(),
+                        String::from_utf8_lossy(stdout),
+                    )));
                 }
                 let observed: WindowsGuardianAttemptObservation =
-                    serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
+                    WindowsGuardianAttemptObservation::from_wire_json(&output.stdout)
+                        .map_err(io::Error::other)?;
                 if !observed.is_consistent()
                     || observed.guardian_identity.process_id != guardian.identity.process_id
                     || observed.guardian_identity.creation_time_100ns
@@ -936,28 +1027,28 @@ mod native {
                     .live_target_identity
                     .as_ref()
                     .ok_or_else(|| io::Error::other("live released target identity absent"))?;
-                let family = captured_family
-                    .lock()
-                    .map_err(|_| io::Error::other("loss ownership poisoned"))?;
-                if !family.iter().any(|held| {
-                    held.identity.pid == target.process_id
-                        && held.identity.birth == u128::from(target.creation_time_100ns)
-                        && !held.has_exited().unwrap_or(true)
-                }) {
+                if root.identity.pid != target.process_id
+                    || root.identity.birth != u128::from(target.creation_time_100ns)
+                    || root.has_exited()?
+                {
                     return Err(io::Error::other(
                         "authenticated released target differs from independently held native fixture identity",
                     ));
                 }
-                drop(family);
+                if Instant::now() >= query_cutoff {
+                    return Err(io::Error::other(
+                        "original loss guardian release query cutoff elapsed",
+                    ));
+                }
                 *captured
                     .lock()
                     .map_err(|_| io::Error::other("loss association poisoned"))? =
                     Some(observed.clone());
-                signal(&gate)?;
+                release()?;
                 // The target now creates one descendant and holds its stdin
                 // barrier. Retain both native identities before the external
                 // action; a mere root-start event cannot certify this phase.
-                let deadline = deadlines.work.min(Instant::now() + Duration::from_secs(30));
+                let deadline = cutoff.min(Instant::now() + Duration::from_secs(30));
                 loop {
                     let bytes = read(&transcript, 16 * 1024 * 1024).map_err(io::Error::other)?;
                     if let Some(child) = crate::windows_consumer_readiness::live_demand_child(

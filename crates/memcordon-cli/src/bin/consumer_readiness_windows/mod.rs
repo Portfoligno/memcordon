@@ -2114,6 +2114,19 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<i32> {
             }
         }
     };
+    if released && descriptor.case == Case::HeldDemand {
+        let abort = descriptor
+            .output_root
+            .join(descriptor::HELD_DEMAND_ABORT_FILE);
+        match read_descriptor_bytes(&abort) {
+            Ok(challenge) if challenge == descriptor.challenge => {
+                return Err(io::Error::other("controller aborted held demand setup"));
+            }
+            Ok(_) => return Err(io::Error::other("held demand abort challenge differs")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
     if released {
         transcript
             .event("controller-released", None, &descriptor.challenge)
