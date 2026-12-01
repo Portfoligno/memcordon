@@ -2804,7 +2804,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{"target": "x86_64-pc-windows-msvc", "runner": "windows-2025", "native-job": "native-windows-x64", "channel": "candidate-native"}]
+        include: [{"target": "x86_64-pc-windows-msvc", "runner": "windows-2022", "native-job": "native-windows-x64", "channel": "candidate-native"}]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 318
     steps:
@@ -2926,7 +2926,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{"target": "x86_64-pc-windows-msvc", "runner": "windows-2025", "native-job": "native-windows-x64", "channel": "candidate-cargo"}]
+        include: [{"target": "x86_64-pc-windows-msvc", "runner": "windows-2022", "native-job": "native-windows-x64", "channel": "candidate-cargo"}]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 318
     steps:

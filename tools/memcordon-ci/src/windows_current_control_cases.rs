@@ -260,12 +260,14 @@ fn run_held(
         ));
     }
     // The restricted actor gets a private executable directory and working directory.
+    // Use the runner's temp root, like the native consumer staging, so the loader
+    // does not resolve the image or working directory through the report tree.
     // Keep the selected workload fixture and its containing directory untouched.
     let probe_directory = if !after_release && !during_drain {
         Some(
             tempfile::Builder::new()
                 .prefix("owner-probe-")
-                .tempdir_in(std::path::absolute(&directory)?)?,
+                .tempdir_in(std::path::absolute(std::env::temp_dir())?)?,
         )
     } else {
         None

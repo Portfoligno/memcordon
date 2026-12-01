@@ -19141,7 +19141,7 @@ fn node_1339() -> Value {
 fn node_1340() -> Value {
     let mut values = serde_yaml::Mapping::new();
     values.insert(text("target"), text("x86_64-pc-windows-msvc"));
-    values.insert(text("runner"), text("windows-2025"));
+    values.insert(text("runner"), text("windows-2022"));
     values.insert(text("native-job"), text("native-windows-x64"));
     values.insert(text("channel"), text("candidate-cargo"));
     Value::Mapping(values)
@@ -19765,7 +19765,7 @@ fn node_1290() -> Value {
 fn node_1291() -> Value {
     let mut values = serde_yaml::Mapping::new();
     values.insert(text("target"), text("x86_64-pc-windows-msvc"));
-    values.insert(text("runner"), text("windows-2025"));
+    values.insert(text("runner"), text("windows-2022"));
     values.insert(text("native-job"), text("native-windows-x64"));
     values.insert(text("channel"), text("candidate-native"));
     Value::Mapping(values)

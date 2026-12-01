@@ -1337,8 +1337,11 @@ fn launch_frontend(
                     system_environment,
                 )
             };
-            if restrict && code == 0xc0000135 {
-                diagnose_restricted_dependencies(&restricted_owned);
+            if restrict && (code == 0xc0000135 || (detached_owner_probe && code == 0xc0000142)) {
+                diagnose_restricted_dependencies(
+                    &restricted_owned,
+                    detached_owner_probe.then(|| Path::new(&executable)),
+                );
             }
         }
         Ok(code as i32)
@@ -1529,7 +1532,7 @@ fn diagnose_known_dll_sections(token: &OwnedHandle) -> serde_json::Value {
 
 // Observe only a finite set of direct import candidates. These leaf-DACL
 // checks do not identify the loader-selected module or model its full access.
-fn diagnose_restricted_dependencies(token: &OwnedHandle) {
+fn diagnose_restricted_dependencies(token: &OwnedHandle, owner_probe_image: Option<&Path>) {
     use std::io::Write;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::OpenOptionsExt;
@@ -1601,20 +1604,32 @@ fn diagnose_restricted_dependencies(token: &OwnedHandle) {
             return Err(io::Error::other("system directory is not absolute"));
         }
         let mut entries = Vec::new();
-        for leaf in [
+        let mut candidates: Vec<_> = [
             "bcrypt.dll",
             "bcryptprimitives.dll",
             "kernel32.dll",
             "advapi32.dll",
             "ntdll.dll",
-        ] {
+        ]
+        .into_iter()
+        .map(|leaf| (leaf, directory.join(leaf)))
+        .collect();
+        if let Some(image) = owner_probe_image {
+            candidates.extend([
+                ("owner-probe-image", image.to_path_buf()),
+                ("kernelbase.dll", directory.join("kernelbase.dll")),
+                ("user32.dll", directory.join("user32.dll")),
+                ("win32u.dll", directory.join("win32u.dll")),
+            ]);
+        }
+        for (leaf, path) in candidates {
             let mut stage = "controller-open-read-control-attributes";
             let result = (|| -> io::Result<serde_json::Value> {
                 let file = OpenOptions::new()
                     .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
                     .share_mode(1)
                     .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(directory.join(leaf))?;
+                    .open(path)?;
                 let mut identity = BY_HANDLE_FILE_INFORMATION::default();
                 stage = "held-file-identity";
                 // SAFETY: exact held file and initialized native output.
@@ -1699,12 +1714,15 @@ fn diagnose_restricted_dependencies(token: &OwnedHandle) {
                 Err(error) => serde_json::json!({"leaf":leaf,"stage":stage,"native_error":error.raw_os_error(),"kind":format!("{:?}",error.kind())}) });
         }
         let directory_text = directory.to_string_lossy();
-        Ok(
-            serde_json::json!({"scope":"system-directory-direct-import-candidates-leaf-dacl-only",
+        let scope = if owner_probe_image.is_some() {
+            "owner-probe-image-and-system-dll-candidates-leaf-dacl-only"
+        } else {
+            "system-directory-direct-import-candidates-leaf-dacl-only"
+        };
+        Ok(serde_json::json!({"scope":scope,
             "system_directory":directory_text.chars().take(256).collect::<String>(),
             "system_directory_truncated":directory_text.chars().count()>256,
-            "entries":entries}),
-        )
+            "entries":entries}))
     };
     let observation = match observe() {
         Ok(value) => value,

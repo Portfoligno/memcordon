@@ -266,16 +266,21 @@ fn validate(value: &Value) -> Result<(), String> {
             }
         }
     }
-    for name in ["public-windows-x64-native", "public-windows-x64-cargo"] {
+    for name in [
+        "candidate-windows-x64-native",
+        "candidate-windows-x64-cargo",
+        "public-windows-x64-native",
+        "public-windows-x64-cargo",
+    ] {
         let job = &jobs[name];
         let rows = job["strategy"]["matrix"]["include"]
             .as_sequence()
-            .ok_or("public Windows matrix absent")?;
+            .ok_or("Windows x64 installed matrix absent")?;
         if job["runs-on"].as_str() != Some("${{ matrix.runner }}")
             || rows.len() != 1
             || rows[0]["runner"].as_str() != Some("windows-2022")
         {
-            return Err("public Windows image changed".into());
+            return Err(format!("{name} must run on windows-2022"));
         }
     }
     Ok(())
@@ -355,12 +360,17 @@ fn cycle_and_success_bypass_mutations_are_rejected() {
     cycle["jobs"]["rehearse"]["needs"] =
         serde_yaml::to_value(["select", "assemble", "rehearsal-tool"]).unwrap();
     assert!(validate(&cycle).is_err());
-    for name in ["public-windows-x64-native", "public-windows-x64-cargo"] {
+    for name in [
+        "candidate-windows-x64-native",
+        "candidate-windows-x64-cargo",
+        "public-windows-x64-native",
+        "public-windows-x64-cargo",
+    ] {
         let mut changed = value.clone();
         changed["jobs"][name]["strategy"]["matrix"]["include"][0]["runner"] = "windows-2025".into();
-        assert!(
-            validate(&changed).is_err(),
-            "{name} must preserve its public image"
+        assert_eq!(
+            validate(&changed),
+            Err(format!("{name} must run on windows-2022"))
         );
     }
     for job in ["assemble", "publish", "recovery-publish"] {
