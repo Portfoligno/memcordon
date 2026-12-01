@@ -938,33 +938,45 @@ pub fn sentinel_frontend(
 
 /// The same private preparation is used once for both members of a matched
 /// pair. The ordinary launcher retains its original two token owners too.
-pub(super) fn select_frontend_caller(restrict: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
+pub(super) fn select_frontend_caller(
+    restrict: bool,
+    detached_owner_probe: bool,
+) -> io::Result<(OwnedHandle, OwnedHandle)> {
     use windows_sys::Win32::Security::{
         CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES,
-        TOKEN_ALL_ACCESS, WinRestrictedCodeSid,
+        TOKEN_ALL_ACCESS, WinRestrictedCodeSid, WinWorldSid,
     };
     let mut primary = std::ptr::null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut primary) } == 0 {
         return Err(frontend_os_error("OpenProcessToken"));
     }
     let primary_owned = unsafe { OwnedHandle::from_raw_handle(primary.cast()) };
-    let mut restricting_sid = [0u32; 17];
-    let mut restricting_length = std::mem::size_of_val(&restricting_sid) as u32;
-    if unsafe {
-        CreateWellKnownSid(
-            WinRestrictedCodeSid,
-            std::ptr::null_mut(),
-            restricting_sid.as_mut_ptr().cast(),
-            &mut restricting_length,
-        )
-    } == 0
+    // The detached owner probe needs World for startup on Server 2022.
+    // Keep it out of callers that can supply the provider's launch token.
+    let include_world = restrict && detached_owner_probe;
+    let count = 1 + usize::from(include_world);
+    let mut sid_storage = [[0u32; 17]; 2];
+    let mut restricting = [SID_AND_ATTRIBUTES::default(); 2];
+    for ((buffer, entry), kind) in sid_storage
+        .iter_mut()
+        .zip(&mut restricting[..count])
+        .zip([WinRestrictedCodeSid, WinWorldSid])
     {
-        return Err(frontend_os_error("CreateWellKnownSid"));
+        let mut length = std::mem::size_of_val(buffer) as u32;
+        // SAFETY: the aligned buffer is large enough for a well-known SID.
+        if unsafe {
+            CreateWellKnownSid(
+                kind,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut length,
+            )
+        } == 0
+        {
+            return Err(frontend_os_error("CreateWellKnownSid"));
+        }
+        entry.Sid = buffer.as_mut_ptr().cast();
     }
-    let restricting = SID_AND_ATTRIBUTES {
-        Sid: restricting_sid.as_mut_ptr().cast(),
-        Attributes: 0,
-    };
     let mut restricted = std::ptr::null_mut();
     if unsafe {
         CreateRestrictedToken(
@@ -974,8 +986,8 @@ pub(super) fn select_frontend_caller(restrict: bool) -> io::Result<(OwnedHandle,
             std::ptr::null(),
             0,
             std::ptr::null(),
-            1,
-            &restricting,
+            count as u32,
+            restricting.as_ptr(),
             &mut restricted,
         )
     } == 0
@@ -988,7 +1000,9 @@ pub(super) fn select_frontend_caller(restrict: bool) -> io::Result<(OwnedHandle,
             "native restricted token was not restricted",
         ));
     }
-    if restrict {
+    if include_world {
+        super::native_fixture_default_dacl::prepare_detached_owner_probe(primary, restricted)?;
+    } else if restrict {
         super::native_fixture_default_dacl::prepare(primary, restricted)?;
     }
     Ok((primary_owned, restricted_owned))
@@ -1043,7 +1057,7 @@ fn launch_frontend(
         let (primary, reduced, profile) = super::compiler_authority::select()?;
         (primary, reduced, Some(profile))
     } else {
-        let (primary, restricted) = select_frontend_caller(restrict)?;
+        let (primary, restricted) = select_frontend_caller(restrict, detached_owner_probe)?;
         (primary, restricted, None)
     };
     // SAFETY: read only this launcher's three standard handles.
@@ -1358,7 +1372,6 @@ fn launch_frontend(
                         Path::new(&executable),
                         &name,
                         launch_token,
-                        &primary_owned,
                         environment,
                         &startup,
                         creation_flags,

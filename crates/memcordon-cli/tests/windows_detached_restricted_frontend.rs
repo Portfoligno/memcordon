@@ -17,10 +17,13 @@ fn detached_restricted_frontend_opens_its_private_desktop_with_the_actual_token(
     assert_eq!(ordinary["restricted"], false);
     assert_eq!(token["restricted"], true);
     assert_eq!(token["user_sid"], ordinary["user_sid"]);
-    // Binary form of the Restricted Code SID (S-1-5-12).
+    // Exact sorted binary restricting SIDs: World (S-1-1-0) and RC (S-1-5-12).
     assert_eq!(
         token["restricting_sids"],
-        serde_json::json!([[1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0]])
+        serde_json::json!([
+            [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+            [1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0]
+        ])
     );
     let station = probe["station"].as_str().unwrap();
     let nonce = station.strip_prefix("MemCordonOwnerProbe-").unwrap();

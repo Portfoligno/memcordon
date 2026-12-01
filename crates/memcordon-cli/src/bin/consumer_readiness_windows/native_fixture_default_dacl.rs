@@ -14,6 +14,7 @@ use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_
 use super::fixture_default_dacl::{self as policy, MAX_ACL_BYTES, RESTRICTED_CODE_SID};
 
 const TOKEN_QUERY_BOUND: usize = 64 * 1024;
+const WORLD_SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
 
 struct Query {
     words: Vec<usize>,
@@ -157,40 +158,54 @@ fn default_acl(token: HANDLE) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn require_restricted_code(token: HANDLE) -> io::Result<()> {
+    require_restricting_sids(token, &[RESTRICTED_CODE_SID])
+}
+
+// Expected SIDs are in canonical binary order.
+fn require_restricting_sids(token: HANDLE, expected: &[&[u8]]) -> io::Result<()> {
     let captured = query(token, TokenRestrictedSids)?;
     let offset = offset_of!(TOKEN_GROUPS, Groups);
-    if captured.length < offset + size_of::<SID_AND_ATTRIBUTES>() {
+    if captured.length < offset + expected.len() * size_of::<SID_AND_ATTRIBUTES>() {
         return Err(io::Error::other(
             "fixture restricting SID inventory is truncated",
         ));
     }
-    // SAFETY: the fixed count and sole entry are within the checked allocation.
-    let count = unsafe { captured.words.as_ptr().cast::<u32>().read_unaligned() };
-    if count != 1 {
+    // SAFETY: the fixed count is within the checked allocation.
+    let count = unsafe { captured.words.as_ptr().cast::<u32>().read_unaligned() } as usize;
+    if count != expected.len() {
         return Err(io::Error::other(
-            "fixture requires exactly the RestrictedCode SID",
+            "fixture restricting SID count differs from the expected profile",
         ));
     }
-    // SAFETY: the entry lies entirely within the returned native extent.
-    let group = unsafe {
-        captured
-            .words
-            .as_ptr()
-            .cast::<u8>()
-            .add(offset)
-            .cast::<SID_AND_ATTRIBUTES>()
-            .read_unaligned()
-    };
-    pointer_range(&captured, group.Sid.cast(), RESTRICTED_CODE_SID.len())?;
-    // SAFETY: the canonical SID-sized range was admitted in this live query.
-    let sid =
-        unsafe { std::slice::from_raw_parts(group.Sid.cast::<u8>(), RESTRICTED_CODE_SID.len()) };
-    if sid != RESTRICTED_CODE_SID
-        || group.Attributes & SE_GROUP_ENABLED as u32 == 0
-        || group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY as u32 != 0
-    {
+    let mut observed = Vec::with_capacity(count);
+    for index in 0..count {
+        // SAFETY: the complete entry array is within the returned extent.
+        let group = unsafe {
+            captured
+                .words
+                .as_ptr()
+                .cast::<u8>()
+                .add(offset)
+                .cast::<SID_AND_ATTRIBUTES>()
+                .add(index)
+                .read_unaligned()
+        };
+        if group.Attributes & SE_GROUP_ENABLED as u32 == 0
+            || group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY as u32 != 0
+        {
+            return Err(io::Error::other("fixture restricting SID is not enabled"));
+        }
+        pointer_range(&captured, group.Sid.cast(), RESTRICTED_CODE_SID.len())?;
+        // SAFETY: both expected SIDs have one subauthority and this prefix is
+        // within the live query. Exact comparison also checks that SID header.
+        observed.push(unsafe {
+            std::slice::from_raw_parts(group.Sid.cast::<u8>(), RESTRICTED_CODE_SID.len())
+        });
+    }
+    observed.sort_unstable();
+    if observed != expected {
         return Err(io::Error::other(
-            "fixture restricting SID is not enabled RestrictedCode",
+            "fixture restricting SIDs differ from the expected profile",
         ));
     }
     Ok(())
@@ -298,6 +313,13 @@ pub(super) fn snapshot(token: HANDLE) -> io::Result<Snapshot> {
 pub(super) fn prepare(source: HANDLE, restricted: HANDLE) -> io::Result<()> {
     prepare_planned(source, restricted, |_, before| {
         require_restricted_code(restricted)?;
+        policy::plan(before.default_acl())
+    })
+}
+
+pub(super) fn prepare_detached_owner_probe(source: HANDLE, restricted: HANDLE) -> io::Result<()> {
+    prepare_planned(source, restricted, |_, before| {
+        require_restricting_sids(restricted, &[WORLD_SID, RESTRICTED_CODE_SID])?;
         policy::plan(before.default_acl())
     })
 }
