@@ -29,6 +29,18 @@ fn detached_restricted_frontend_opens_its_private_desktop_with_the_actual_token(
     assert_eq!(probe["desktop"], "Probe");
     assert_eq!(probe["station_visible"], false);
     assert_eq!(probe["console_code_page"], 0);
+    let system_root = probe["system_root"].as_str().unwrap();
+    let system_drive = probe["system_drive"].as_str().unwrap();
+    assert_eq!(system_drive.len(), 2);
+    assert!(system_drive.ends_with(':'));
+    assert!(
+        system_root
+            .to_ascii_uppercase()
+            .starts_with(&format!("{}\\", system_drive.to_ascii_uppercase()))
+    );
+    assert_eq!(probe["windir"], system_root);
+    assert_eq!(probe["path_present"], false);
+    assert_eq!(probe["temp_present"], false);
 }
 
 #[test]
@@ -45,7 +57,7 @@ fn detached_restricted_frontend_preserves_child_exit_status_and_diagnostic() {
     assert!(pid.parse::<u32>().unwrap() > 0);
     let station_nonce = fields
         .trim_end_matches(['\r', '\n'])
-        .strip_prefix("exit-code=37 exit-code-hex=0x00000025 restricted=true system-environment=false detached-owner-probe=true requested-desktop=MemCordonOwnerProbe-")
+        .strip_prefix("exit-code=37 exit-code-hex=0x00000025 restricted=true system-environment=true detached-owner-probe=true requested-desktop=MemCordonOwnerProbe-")
         .and_then(|binding| binding.strip_suffix("\\Probe"))
         .unwrap_or_else(|| panic!("unexpected child status fields {fields:?}"));
     assert_eq!(station_nonce.len(), 32);

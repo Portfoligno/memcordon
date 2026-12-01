@@ -1003,6 +1003,9 @@ fn launch_frontend(
     let original_watchdog = std::time::Instant::now() + std::time::Duration::from_secs(660);
     use super::compiler_authority::{qualification_premise, qualification_stage};
     use super::descriptor::gate_precondition::CompilerQualificationStage::*;
+    use memcordon_windows_launch_core::{
+        PreparedLoaderEnvironmentV1, create_process_as_user_native,
+    };
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{
         GetHandleInformation, HANDLE_FLAG_INHERIT, SetHandleInformation,
@@ -1011,7 +1014,7 @@ fn launch_frontend(
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DETACHED_PROCESS,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
         DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
         InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
         ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
@@ -1143,6 +1146,26 @@ fn launch_frontend(
         command_line.push(0);
         let name: Vec<u16> = executable.encode_wide().chain(Some(0)).collect();
         let mut process = PROCESS_INFORMATION::default();
+        let loader_environment = if detached_owner_probe {
+            let root_name: Vec<_> = "SystemRoot".encode_utf16().collect();
+            let directory = super::fixture_environment::entries()?
+                .into_iter()
+                .find(|entry| entry.name == root_name)
+                .ok_or_else(|| io::Error::other("fixture SystemRoot is missing"))?
+                .value;
+            // The fixture validates SystemRoot as an absolute drive path.
+            let drive = directory[..2].to_vec();
+            Some(
+                PreparedLoaderEnvironmentV1::canonical_minimal_system([
+                    drive,
+                    directory.clone(),
+                    directory,
+                ])
+                .map_err(io::Error::other)?,
+            )
+        } else {
+            None
+        };
         let environment = if system_environment {
             Some(
                 memcordon_core::encode_windows_environment_block(
@@ -1153,8 +1176,13 @@ fn launch_frontend(
         } else {
             None
         };
-        // SAFETY: measured absolute image, reviewed native argv encoder, held
-        // token and exact three-handle list. This is never a shell invocation.
+        // The owner probe uses the production loader's minimal Unicode block.
+        // The outer fixture's environment is for its own startup.
+        let environment = loader_environment
+            .as_ref()
+            .map(PreparedLoaderEnvironmentV1::units)
+            .or(environment.as_deref());
+        let environment_ptr = environment.map_or(std::ptr::null(), |block| block.as_ptr().cast());
         let token = if restrict || reduced_compiler {
             restricted_owned.as_raw_handle()
         } else {
@@ -1165,15 +1193,15 @@ fn launch_frontend(
                 primary_owned.as_raw_handle(),
                 token,
                 &startup,
-                environment
-                    .as_ref()
-                    .map_or(std::ptr::null(), |block| block.as_ptr().cast()),
+                environment_ptr,
                 path,
                 original_watchdog,
             )?;
         }
+        // SAFETY: held token, absolute image, NUL-terminated argv and optional
+        // environment, live startup pointers and exact inherited handle list.
         if unsafe {
-            CreateProcessAsUserW(
+            create_process_as_user_native(
                 token,
                 name.as_ptr(),
                 command_line.as_mut_ptr(),
@@ -1187,14 +1215,12 @@ fn launch_frontend(
                     } else {
                         0
                     }
-                    | if system_environment {
+                    | if environment.is_some() {
                         CREATE_UNICODE_ENVIRONMENT
                     } else {
                         0
                     },
-                environment
-                    .as_ref()
-                    .map_or(std::ptr::null(), |block| block.as_ptr().cast()),
+                environment_ptr,
                 std::ptr::null(),
                 &startup.StartupInfo,
                 &mut process,
@@ -1293,12 +1319,11 @@ fn launch_frontend(
                 );
                 writeln!(
                     io::stderr().lock(),
-                    "native-frontend phase=inner-child-exited child-pid={} exit-code={} exit-code-hex=0x{:08x} restricted={} system-environment={} detached-owner-probe=true requested-desktop={}",
+                    "native-frontend phase=inner-child-exited child-pid={} exit-code={} exit-code-hex=0x{:08x} restricted={} system-environment=true detached-owner-probe=true requested-desktop={}",
                     process.dwProcessId,
                     code,
                     code,
                     restrict,
-                    system_environment,
                     binding,
                 )
             } else {

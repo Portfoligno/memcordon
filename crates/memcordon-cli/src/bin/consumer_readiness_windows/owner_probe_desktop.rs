@@ -270,6 +270,11 @@ pub(super) fn snapshot() -> io::Result<Vec<u8>> {
         "station_visible": flags.dwFlags & 1 != 0,
         // SAFETY: GetConsoleCP reads the calling process's console, if any.
         "console_code_page": unsafe { GetConsoleCP() },
+        "system_drive": std::env::var("SystemDrive").ok(),
+        "system_root": std::env::var("SystemRoot").ok(),
+        "windir": std::env::var("windir").ok(),
+        "path_present": std::env::var_os("PATH").is_some(),
+        "temp_present": std::env::var_os("TEMP").is_some(),
         "token": token,
     }))
     .map_err(io::Error::other)
