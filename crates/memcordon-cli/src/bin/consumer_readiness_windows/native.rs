@@ -1370,10 +1370,21 @@ fn launch_frontend(
     operation
 }
 
+const OWNER_PROBE_DLL_CANDIDATES: [&str; 5] = [
+    "kernelbase.dll",
+    "user32.dll",
+    "win32u.dll",
+    "ws2_32.dll",
+    "ucrtbase.dll",
+];
+
 // Query existing native sections without mapping them or asserting that the
 // loader selected them. This uses the already duplicated original restricted
 // token solely for a section-DACL check, without thread impersonation.
-fn diagnose_known_dll_sections(token: &OwnedHandle) -> serde_json::Value {
+fn diagnose_known_dll_sections(
+    token: &OwnedHandle,
+    detached_owner_probe: bool,
+) -> serde_json::Value {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{HANDLE, LocalFree, UNICODE_STRING};
@@ -1446,7 +1457,14 @@ fn diagnose_known_dll_sections(token: &OwnedHandle) -> serde_json::Value {
         "kernel32.dll",
         "advapi32.dll",
         "ntdll.dll",
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        detached_owner_probe
+            .then_some(OWNER_PROBE_DLL_CANDIDATES)
+            .into_iter()
+            .flatten(),
+    ) {
         let mut storage: Vec<u16> = leaf.encode_utf16().collect();
         let mut name = UNICODE_STRING::default();
         let section_attributes = attributes(&mut storage, &mut name, directory.as_raw_handle());
@@ -1530,7 +1548,92 @@ fn diagnose_known_dll_sections(token: &OwnedHandle) -> serde_json::Value {
         "directory_ntstatus":directory_status,"entries":entries})
 }
 
-// Observe only a finite set of direct import candidates. These leaf-DACL
+const OWNER_PROBE_PE_LIMIT: u64 = 64 * 1024 * 1024;
+
+fn owner_probe_pe_imports(reader: impl io::Read, limit: u64) -> serde_json::Value {
+    use io::Read;
+    use sha2::{Digest, Sha256};
+
+    let mut bytes = Vec::new();
+    if let Err(error) = reader.take(limit + 1).read_to_end(&mut bytes) {
+        return serde_json::json!({"status":"read-failed","native_error":error.raw_os_error()});
+    }
+    if bytes.len() as u64 > limit {
+        return serde_json::json!({"status":"image-bound-exceeded"});
+    }
+    let sha256 = super::controller_gate_diagnostic::hex(&Sha256::digest(&bytes));
+    let Ok(imports) = memcordon_core::parse_windows_pe_imports(&bytes) else {
+        return serde_json::json!({"status":"parse-failed","image_sha256":sha256});
+    };
+    serde_json::json!({
+        "status":"parsed",
+        "scope":"held-image-direct-pe-imports-only",
+        "image_sha256":sha256,
+        "image_bytes":bytes.len(),
+        "machine":imports.machine,
+        "normal":bounded_owner_probe_import_names(&imports.normal),
+        "delayed":bounded_owner_probe_import_names(&imports.delayed),
+    })
+}
+
+fn bounded_owner_probe_import_names(names: &[String]) -> serde_json::Value {
+    let selected: Vec<_> = names
+        .iter()
+        .take(24)
+        .map(|name| {
+            let mut end = name.len().min(96);
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            serde_json::json!({"name":&name[..end],"truncated":end < name.len()})
+        })
+        .collect();
+    serde_json::json!({"count":names.len(),"entries":selected})
+}
+
+#[cfg(test)]
+mod owner_probe_pe_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn owner_probe_dll_candidates_are_fixed() {
+        assert_eq!(
+            OWNER_PROBE_DLL_CANDIDATES,
+            [
+                "kernelbase.dll",
+                "user32.dll",
+                "win32u.dll",
+                "ws2_32.dll",
+                "ucrtbase.dll",
+            ]
+        );
+    }
+
+    #[test]
+    fn inventory_reports_oversize_and_parse_failure_separately() {
+        let bytes = b"invalid PE";
+        assert_eq!(
+            owner_probe_pe_imports(&bytes[..], bytes.len() as u64 - 1)["status"],
+            "image-bound-exceeded"
+        );
+        let malformed = owner_probe_pe_imports(&bytes[..], bytes.len() as u64);
+        assert_eq!(malformed["status"], "parse-failed");
+        assert_eq!(malformed["image_sha256"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn inventory_bounds_names_and_keeps_the_original_count() {
+        let names = vec![format!("{}é", "a".repeat(95)); 25];
+        let bounded = bounded_owner_probe_import_names(&names);
+        assert_eq!(bounded["count"], 25);
+        let entries = bounded["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 24);
+        assert_eq!(entries[0]["name"], "a".repeat(95));
+        assert_eq!(entries[0]["truncated"], true);
+    }
+}
+
+// Observe only a finite set of DLL candidates. These leaf-DACL
 // checks do not identify the loader-selected module or model its full access.
 fn diagnose_restricted_dependencies(token: &OwnedHandle, owner_probe_image: Option<&Path>) {
     use std::io::Write;
@@ -1569,7 +1672,8 @@ fn diagnose_restricted_dependencies(token: &OwnedHandle, owner_probe_image: Opti
         }
         // SAFETY: successful duplication transfers exactly one token reference.
         let impersonation = unsafe { OwnedHandle::from_raw_handle(impersonation) };
-        let sections = diagnose_known_dll_sections(&impersonation).to_string();
+        let sections =
+            diagnose_known_dll_sections(&impersonation, owner_probe_image.is_some()).to_string();
         if sections.len() + "native-frontend known-dll-access=".len() + 1 <= 8192 {
             let _ = writeln!(
                 io::stderr().lock(),
@@ -1615,21 +1719,29 @@ fn diagnose_restricted_dependencies(token: &OwnedHandle, owner_probe_image: Opti
         .map(|leaf| (leaf, directory.join(leaf)))
         .collect();
         if let Some(image) = owner_probe_image {
-            candidates.extend([
-                ("owner-probe-image", image.to_path_buf()),
-                ("kernelbase.dll", directory.join("kernelbase.dll")),
-                ("user32.dll", directory.join("user32.dll")),
-                ("win32u.dll", directory.join("win32u.dll")),
-            ]);
+            candidates.push(("owner-probe-image", image.to_path_buf()));
+            candidates.extend(
+                OWNER_PROBE_DLL_CANDIDATES
+                    .into_iter()
+                    .map(|leaf| (leaf, directory.join(leaf))),
+            );
         }
         for (leaf, path) in candidates {
             let mut stage = "controller-open-read-control-attributes";
             let result = (|| -> io::Result<serde_json::Value> {
-                let file = OpenOptions::new()
-                    .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
-                    .share_mode(1)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(path)?;
+                let open = |access| {
+                    OpenOptions::new()
+                        .access_mode(access)
+                        .share_mode(1)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                        .open(&path)
+                };
+                let access = READ_CONTROL | FILE_READ_ATTRIBUTES;
+                let file = if leaf == "owner-probe-image" {
+                    open(access | FILE_GENERIC_READ).or_else(|_| open(access))?
+                } else {
+                    open(access)?
+                };
                 let mut identity = BY_HANDLE_FILE_INFORMATION::default();
                 stage = "held-file-identity";
                 // SAFETY: exact held file and initialized native output.
@@ -1638,6 +1750,24 @@ fn diagnose_restricted_dependencies(token: &OwnedHandle, owner_probe_image: Opti
                 }
                 if identity.dwFileAttributes & 0x410 != 0 {
                     return Err(io::Error::other("candidate is directory or reparse point"));
+                }
+                if leaf == "owner-probe-image" {
+                    let imports = owner_probe_pe_imports(&file, OWNER_PROBE_PE_LIMIT);
+                    let encoded = serde_json::json!({
+                        "volume":identity.dwVolumeSerialNumber,
+                        "file_index":(u64::from(identity.nFileIndexHigh)<<32)|u64::from(identity.nFileIndexLow),
+                        "inventory":imports,
+                    })
+                    .to_string();
+                    let mut stderr = io::stderr().lock();
+                    if encoded.len() <= 8192 {
+                        let _ = writeln!(stderr, "native-frontend owner-probe-pe={encoded}");
+                    } else {
+                        let _ = writeln!(
+                            stderr,
+                            "native-frontend owner-probe-pe-unavailable=serialized-bound-exceeded"
+                        );
+                    }
                 }
                 let mut descriptor = std::ptr::null_mut();
                 stage = "held-file-security-descriptor";
