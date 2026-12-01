@@ -19,6 +19,9 @@ use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, GetCurrentProcess, OpenProcessToken,
 };
 
+#[path = "owner_probe_replay.rs"]
+mod owner_probe_replay;
+
 fn wide(value: &Path) -> Vec<u16> {
     value.as_os_str().encode_wide().chain(Some(0)).collect()
 }
@@ -1183,11 +1186,12 @@ fn launch_frontend(
             .map(PreparedLoaderEnvironmentV1::units)
             .or(environment.as_deref());
         let environment_ptr = environment.map_or(std::ptr::null(), |block| block.as_ptr().cast());
-        let token = if restrict || reduced_compiler {
-            restricted_owned.as_raw_handle()
+        let launch_token = if restrict || reduced_compiler {
+            &restricted_owned
         } else {
-            primary_owned.as_raw_handle()
+            &primary_owned
         };
+        let token = launch_token.as_raw_handle();
         if let Some(path) = gate_control_descriptor {
             super::native_gate_precondition::run(
                 primary_owned.as_raw_handle(),
@@ -1198,6 +1202,18 @@ fn launch_frontend(
                 original_watchdog,
             )?;
         }
+        let creation_flags = CREATE_SUSPENDED
+            | EXTENDED_STARTUPINFO_PRESENT
+            | if detached_owner_probe {
+                DETACHED_PROCESS
+            } else {
+                0
+            }
+            | if environment.is_some() {
+                CREATE_UNICODE_ENVIRONMENT
+            } else {
+                0
+            };
         // SAFETY: held token, absolute image, NUL-terminated argv and optional
         // environment, live startup pointers and exact inherited handle list.
         if unsafe {
@@ -1208,18 +1224,7 @@ fn launch_frontend(
                 std::ptr::null(),
                 std::ptr::null(),
                 1,
-                CREATE_SUSPENDED
-                    | EXTENDED_STARTUPINFO_PRESENT
-                    | if detached_owner_probe {
-                        DETACHED_PROCESS
-                    } else {
-                        0
-                    }
-                    | if environment.is_some() {
-                        CREATE_UNICODE_ENVIRONMENT
-                    } else {
-                        0
-                    },
+                creation_flags,
                 environment_ptr,
                 std::ptr::null(),
                 &startup.StartupInfo,
@@ -1337,11 +1342,27 @@ fn launch_frontend(
                     system_environment,
                 )
             };
-            if restrict && (code == 0xc0000135 || (detached_owner_probe && code == 0xc0000142)) {
+            let owner_probe_init_failed = detached_owner_probe && code == 0xc0000142;
+            if restrict && (code == 0xc0000135 || owner_probe_init_failed) {
                 diagnose_restricted_dependencies(
                     &restricted_owned,
                     detached_owner_probe.then(|| Path::new(&executable)),
+                    owner_probe_init_failed,
                 );
+            }
+            if owner_probe_init_failed {
+                // SAFETY: the scoped debugger joins before any startup buffer,
+                // attribute storage, desktop, or inherited handle is released.
+                unsafe {
+                    owner_probe_replay::replay(
+                        Path::new(&executable),
+                        &name,
+                        launch_token,
+                        environment,
+                        &startup,
+                        creation_flags,
+                    );
+                }
             }
         }
         Ok(code as i32)
@@ -1378,12 +1399,25 @@ const OWNER_PROBE_DLL_CANDIDATES: [&str; 5] = [
     "ucrtbase.dll",
 ];
 
+// Section-only candidates for transitive imports. Keep the existing file-DACL
+// evidence focused on its original set of leaves.
+const OWNER_PROBE_TRANSITIVE_KNOWN_DLLS: [&str; 7] = [
+    "sechost.dll",
+    "rpcrt4.dll",
+    "msvcrt.dll",
+    "cryptbase.dll",
+    "sspicli.dll",
+    "nsi.dll",
+    "mswsock.dll",
+];
+
 // Query existing native sections without mapping them or asserting that the
 // loader selected them. This uses the already duplicated original restricted
 // token solely for a section-DACL check, without thread impersonation.
 fn diagnose_known_dll_sections(
     token: &OwnedHandle,
     detached_owner_probe: bool,
+    owner_probe_init_failed: bool,
 ) -> serde_json::Value {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
@@ -1462,6 +1496,12 @@ fn diagnose_known_dll_sections(
     .chain(
         detached_owner_probe
             .then_some(OWNER_PROBE_DLL_CANDIDATES)
+            .into_iter()
+            .flatten(),
+    )
+    .chain(
+        owner_probe_init_failed
+            .then_some(OWNER_PROBE_TRANSITIVE_KNOWN_DLLS)
             .into_iter()
             .flatten(),
     ) {
@@ -1635,7 +1675,11 @@ mod owner_probe_pe_diagnostic_tests {
 
 // Observe only a finite set of DLL candidates. These leaf-DACL
 // checks do not identify the loader-selected module or model its full access.
-fn diagnose_restricted_dependencies(token: &OwnedHandle, owner_probe_image: Option<&Path>) {
+fn diagnose_restricted_dependencies(
+    token: &OwnedHandle,
+    owner_probe_image: Option<&Path>,
+    owner_probe_init_failed: bool,
+) {
     use std::io::Write;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::OpenOptionsExt;
@@ -1672,8 +1716,12 @@ fn diagnose_restricted_dependencies(token: &OwnedHandle, owner_probe_image: Opti
         }
         // SAFETY: successful duplication transfers exactly one token reference.
         let impersonation = unsafe { OwnedHandle::from_raw_handle(impersonation) };
-        let sections =
-            diagnose_known_dll_sections(&impersonation, owner_probe_image.is_some()).to_string();
+        let sections = diagnose_known_dll_sections(
+            &impersonation,
+            owner_probe_image.is_some(),
+            owner_probe_init_failed,
+        )
+        .to_string();
         if sections.len() + "native-frontend known-dll-access=".len() + 1 <= 8192 {
             let _ = writeln!(
                 io::stderr().lock(),
