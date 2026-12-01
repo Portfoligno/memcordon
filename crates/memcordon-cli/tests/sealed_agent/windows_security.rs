@@ -3396,6 +3396,54 @@ fn user_object_absolute_conversion_rejects_a_missing_primary_group() {
 }
 
 #[test]
+fn private_target_dacls_never_grant_world_from_restricting_sids() {
+    let token = crate::windows::token::restricted_code_world_current_primary_for_test().unwrap();
+    assert_eq!(
+        crate::windows::token::token_restricting_sids(token.raw()).unwrap(),
+        ["S-1-1-0", "S-1-5-12"]
+    );
+    let policy =
+        target_user_object_policy(token.raw(), TargetUserObjectPolicyRoleV1::DirectTarget).unwrap();
+    assert_eq!(
+        policy.restriction,
+        TargetRestrictionSemantics::Restricted {
+            restricting_sids: vec!["S-1-1-0".to_owned(), "S-1-5-12".to_owned()],
+        }
+    );
+    let kernel =
+        crate::windows::security::TargetKernelObjectPolicyV1::capture(token.raw()).unwrap();
+    assert_eq!(kernel.restricting_trustee_count, 1);
+    let station_sddl = target_window_station_sddl(token.raw()).unwrap();
+    let desktop_sddl = target_desktop_sddl(token.raw()).unwrap();
+    let pipe_sddl =
+        crate::windows::security::target_desktop_bootstrap_pipe_sddl(token.raw()).unwrap();
+    for sddl in [
+        station_sddl.as_str(),
+        desktop_sddl.as_str(),
+        pipe_sddl.as_str(),
+        kernel.process_sddl(),
+        kernel.thread_sddl(),
+    ] {
+        assert!(!sddl.contains(";;;S-1-1-0)"), "World granted: {sddl}");
+        assert!(!sddl.contains(";;;WD)"), "World granted: {sddl}");
+        assert!(sddl.contains(";;;S-1-5-12)"), "RC missing: {sddl}");
+    }
+    // The restricting pass is satisfied by Restricted Code alone.
+    let station = SecurityDescriptor::from_sddl(&station_sddl).unwrap();
+    assert_eq!(
+        station
+            .private_window_station_access_check(token.raw())
+            .unwrap(),
+        (true, TARGET_PRIVATE_WINDOW_STATION_ACCESS)
+    );
+    let desktop = SecurityDescriptor::from_sddl(&desktop_sddl).unwrap();
+    assert_eq!(
+        desktop.private_desktop_access_check(token.raw()).unwrap(),
+        (true, TARGET_PRIVATE_DESKTOP_ACCESS)
+    );
+}
+
+#[test]
 fn target_private_user_object_access_checks_distinguish_station_and_desktop() {
     let tokens = [
         crate::windows::token::restricted_current_primary().unwrap(),

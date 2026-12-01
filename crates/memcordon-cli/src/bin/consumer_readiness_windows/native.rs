@@ -938,10 +938,7 @@ pub fn sentinel_frontend(
 
 /// The same private preparation is used once for both members of a matched
 /// pair. The ordinary launcher retains its original two token owners too.
-pub(super) fn select_frontend_caller(
-    restrict: bool,
-    detached_owner_probe: bool,
-) -> io::Result<(OwnedHandle, OwnedHandle)> {
+pub(super) fn select_frontend_caller(restrict: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
     use windows_sys::Win32::Security::{
         CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES,
         TOKEN_ALL_ACCESS, WinRestrictedCodeSid, WinWorldSid,
@@ -951,10 +948,10 @@ pub(super) fn select_frontend_caller(
         return Err(frontend_os_error("OpenProcessToken"));
     }
     let primary_owned = unsafe { OwnedHandle::from_raw_handle(primary.cast()) };
-    // The detached owner probe needs World for startup on Server 2022.
-    // Keep it out of callers that can supply the provider's launch token.
-    let include_world = restrict && detached_owner_probe;
-    let count = 1 + usize::from(include_world);
+    // Every restricted fixture caller needs World beside Restricted Code for
+    // DLL initialization on Server 2022. The sealed provider never grants
+    // World in private DACLs derived from a launch token's restricting SIDs.
+    let count = 1 + usize::from(restrict);
     let mut sid_storage = [[0u32; 17]; 2];
     let mut restricting = [SID_AND_ATTRIBUTES::default(); 2];
     for ((buffer, entry), kind) in sid_storage
@@ -1000,9 +997,7 @@ pub(super) fn select_frontend_caller(
             "native restricted token was not restricted",
         ));
     }
-    if include_world {
-        super::native_fixture_default_dacl::prepare_detached_owner_probe(primary, restricted)?;
-    } else if restrict {
+    if restrict {
         super::native_fixture_default_dacl::prepare(primary, restricted)?;
     }
     Ok((primary_owned, restricted_owned))
@@ -1057,7 +1052,7 @@ fn launch_frontend(
         let (primary, reduced, profile) = super::compiler_authority::select()?;
         (primary, reduced, Some(profile))
     } else {
-        let (primary, restricted) = select_frontend_caller(restrict, detached_owner_probe)?;
+        let (primary, restricted) = select_frontend_caller(restrict)?;
         (primary, restricted, None)
     };
     // SAFETY: read only this launcher's three standard handles.

@@ -7,6 +7,14 @@ pub const MAX_ACL_BYTES: usize = 8 * 1024;
 pub const MAX_ACES: usize = 64;
 /// Canonical binary S-1-5-12: revision, count, identifier authority, RID.
 pub const RESTRICTED_CODE_SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0];
+/// Canonical binary S-1-1-0 (World), needed only in the restricted fixture
+/// caller's `SidsToRestrict` for DLL initialization on Server 2022. It is
+/// never added to a default or private DACL.
+#[allow(dead_code)] // Not every path-included consumer selects the caller profile.
+pub const WORLD_SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+/// Exact sorted binary restricting SIDs of every restricted fixture caller.
+#[allow(dead_code)] // Not every path-included consumer selects the caller profile.
+pub const RESTRICTED_FIXTURE_RESTRICTING_SIDS: &[&[u8]] = &[WORLD_SID, RESTRICTED_CODE_SID];
 
 const ACL_REVISION: u8 = 2;
 const ACL_HEADER_BYTES: usize = 8;

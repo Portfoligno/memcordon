@@ -168,7 +168,8 @@ pub(crate) use derivation::{
 };
 #[cfg(test)]
 pub(crate) use fixture_derivation::{
-    effective_thread_token_identity_validation_for_test, restricted_fixture_open_error_for_test,
+    effective_thread_token_identity_validation_for_test,
+    restricted_code_world_current_primary_for_test, restricted_fixture_open_error_for_test,
 };
 #[cfg(test)]
 pub(crate) use query::{privilege_is_enabled_sensitive_for_test, token_query_error_for_test};

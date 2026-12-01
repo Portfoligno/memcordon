@@ -228,10 +228,11 @@ pub(super) fn run() -> io::Result<i32> {
     let token: super::descriptor::gate_precondition::TokenObservation =
         serde_json::from_slice(&super::native::token_observation()?).map_err(io::Error::other)?;
     if !token.restricted
-        || token.restricting_sids != [super::fixture_default_dacl::RESTRICTED_CODE_SID.to_vec()]
+        || token.restricting_sids
+            != super::fixture_default_dacl::RESTRICTED_FIXTURE_RESTRICTING_SIDS
     {
         return Err(io::Error::other(
-            "deadline regression requires the actual RC-only fixture token",
+            "deadline regression requires the actual restricted fixture token",
         ));
     }
     let before = super::native_fixture_default_dacl::snapshot(-4_isize as _)?;

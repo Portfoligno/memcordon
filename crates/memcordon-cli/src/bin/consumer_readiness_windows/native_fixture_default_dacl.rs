@@ -11,10 +11,11 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY};
 
-use super::fixture_default_dacl::{self as policy, MAX_ACL_BYTES, RESTRICTED_CODE_SID};
+use super::fixture_default_dacl::{
+    self as policy, MAX_ACL_BYTES, RESTRICTED_CODE_SID, RESTRICTED_FIXTURE_RESTRICTING_SIDS,
+};
 
 const TOKEN_QUERY_BOUND: usize = 64 * 1024;
-const WORLD_SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
 
 struct Query {
     words: Vec<usize>,
@@ -157,8 +158,8 @@ fn default_acl(token: HANDLE) -> io::Result<Option<Vec<u8>>> {
     ))
 }
 
-fn require_restricted_code(token: HANDLE) -> io::Result<()> {
-    require_restricting_sids(token, &[RESTRICTED_CODE_SID])
+fn require_restricted_fixture_sids(token: HANDLE) -> io::Result<()> {
+    require_restricting_sids(token, RESTRICTED_FIXTURE_RESTRICTING_SIDS)
 }
 
 // Expected SIDs are in canonical binary order.
@@ -312,14 +313,7 @@ pub(super) fn snapshot(token: HANDLE) -> io::Result<Snapshot> {
 
 pub(super) fn prepare(source: HANDLE, restricted: HANDLE) -> io::Result<()> {
     prepare_planned(source, restricted, |_, before| {
-        require_restricted_code(restricted)?;
-        policy::plan(before.default_acl())
-    })
-}
-
-pub(super) fn prepare_detached_owner_probe(source: HANDLE, restricted: HANDLE) -> io::Result<()> {
-    prepare_planned(source, restricted, |_, before| {
-        require_restricting_sids(restricted, &[WORLD_SID, RESTRICTED_CODE_SID])?;
+        require_restricted_fixture_sids(restricted)?;
         policy::plan(before.default_acl())
     })
 }

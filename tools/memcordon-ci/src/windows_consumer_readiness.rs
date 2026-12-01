@@ -11,6 +11,8 @@ use std::time::Duration;
 
 #[path = "../../../crates/memcordon-cli/src/bin/consumer_readiness_windows/descriptor.rs"]
 pub mod descriptor;
+#[path = "../../../crates/memcordon-cli/src/bin/consumer_readiness_windows/fixture_default_dacl.rs"]
+pub mod fixture_default_dacl;
 #[path = "windows_gate_label.rs"]
 #[cfg(windows)]
 mod gate_label;
@@ -2820,7 +2822,7 @@ pub fn assess(
         let changed: TokenObservation = serde_json::from_slice(&changed.value)?;
         if !changed.restricted
             || changed.user_sid != case.expected_token.user_sid
-            || changed.restricting_sids != vec![vec![1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0]]
+            || changed.restricting_sids != fixture_default_dacl::RESTRICTED_FIXTURE_RESTRICTING_SIDS
         {
             return Err(CiError::Message(
                 "allowed token-change descendant envelope differs".into(),
@@ -5815,9 +5817,10 @@ pub(crate) mod native {
                 ));
             }
             if restricted
-                && token.restricting_sids != vec![vec![1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0]]
+                && token.restricting_sids
+                    != fixture_default_dacl::RESTRICTED_FIXTURE_RESTRICTING_SIDS
             {
-                return Err(CiError::Message("native restricted caller does not use the independently granted RestrictedCode principal".into()));
+                return Err(CiError::Message("native restricted caller does not use the exact World plus RestrictedCode restricting profile".into()));
             }
             let path = config.output_directory.join(if restricted {
                 "windows-restricted-token.json"
@@ -13301,7 +13304,8 @@ pub(crate) mod native {
                     };
                     if token != input.expected_token
                         || !token.restricted
-                        || token.restricting_sids != vec![vec![1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0]]
+                        || token.restricting_sids
+                            != fixture_default_dacl::RESTRICTED_FIXTURE_RESTRICTING_SIDS
                         || frontend_exit.status != 2
                         || !output.stdout.is_empty()
                         || failure["sources"][0]["observation"]["cleanup"] != "ok"

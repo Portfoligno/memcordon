@@ -439,19 +439,28 @@ fn private_rc_fixture_default_objects_work_without_changing_source_or_external_d
     let controlled = user_acl(source.as_raw_handle());
     set_private_acl(source.as_raw_handle(), &controlled);
     let source_before = snapshot(source.as_raw_handle()).unwrap();
-    let mut rc_storage = vec![0usize; RESTRICTED_CODE_SID.len().div_ceil(size_of::<usize>())];
-    // SAFETY: aligned SID allocation covers the entire canonical RC SID.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            RESTRICTED_CODE_SID.as_ptr(),
-            rc_storage.as_mut_ptr().cast::<u8>(),
-            RESTRICTED_CODE_SID.len(),
-        )
-    };
-    let restricting = SID_AND_ATTRIBUTES {
-        Sid: rc_storage.as_mut_ptr().cast(),
-        Attributes: 0,
-    };
+    let mut sid_storage: Vec<Vec<usize>> = RESTRICTED_FIXTURE_RESTRICTING_SIDS
+        .iter()
+        .map(|sid| {
+            let mut storage = vec![0usize; sid.len().div_ceil(size_of::<usize>())];
+            // SAFETY: aligned SID allocation covers the entire canonical SID.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    sid.as_ptr(),
+                    storage.as_mut_ptr().cast::<u8>(),
+                    sid.len(),
+                )
+            };
+            storage
+        })
+        .collect();
+    let restricting: Vec<SID_AND_ATTRIBUTES> = sid_storage
+        .iter_mut()
+        .map(|storage| SID_AND_ATTRIBUTES {
+            Sid: storage.as_mut_ptr().cast(),
+            Attributes: 0,
+        })
+        .collect();
     let mut derived = std::ptr::null_mut();
     live(deadline);
     // SAFETY: same actual fixture recipe, but derived ONLY from our private
@@ -465,8 +474,8 @@ fn private_rc_fixture_default_objects_work_without_changing_source_or_external_d
                 std::ptr::null(),
                 0,
                 std::ptr::null(),
-                1,
-                &restricting,
+                restricting.len() as u32,
+                restricting.as_ptr(),
                 &mut derived,
             )
         },
@@ -564,7 +573,7 @@ fn private_rc_fixture_default_objects_work_without_changing_source_or_external_d
         default_acl(effective.as_raw_handle()).unwrap(),
         after.default_acl
     );
-    require_restricted_code(effective.as_raw_handle()).unwrap();
+    require_restricted_fixture_sids(effective.as_raw_handle()).unwrap();
     let mut identity = ThreadIdentity::enter(effective.as_raw_handle());
     let event = match create_event(&default_name, std::ptr::null(), deadline) {
         Ok(event) => event,

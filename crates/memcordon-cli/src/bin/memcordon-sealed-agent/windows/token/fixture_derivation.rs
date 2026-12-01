@@ -416,6 +416,52 @@ pub fn restricted_current_primary() -> Result<OwnedHandle, String> {
     restricted_current_primary_with_flags(DISABLE_MAX_PRIVILEGE)
 }
 
+/// A Restricted Code plus World primary, matching the consumer readiness
+/// restricted caller profile, for private-DACL World-exclusion tests.
+#[cfg(test)]
+pub(crate) fn restricted_code_world_current_primary_for_test() -> Result<OwnedHandle, String> {
+    let source = current_process_token_with_access(CALLER_PRIMARY_LAUNCH_ACCESS)?;
+    let restricted_code = allocated_sid("S-1-5-12")?;
+    let world = match allocated_sid(memcordon_core::WINDOWS_WORLD_SID) {
+        Ok(world) => world,
+        Err(error) => {
+            // SAFETY: restricted_code is the exact LocalAlloc allocation above.
+            unsafe { LocalFree(restricted_code) };
+            return Err(error);
+        }
+    };
+    let restricting = [restricted_code, world].map(|sid| SID_AND_ATTRIBUTES {
+        Sid: sid,
+        Attributes: CREATE_RESTRICTED_TOKEN_INPUT_ATTRIBUTES,
+    });
+    let mut restricted = ptr::null_mut();
+    // SAFETY: the source token and both restricting SIDs remain live for the
+    // call; the returned token is transferred into OwnedHandle.
+    let created = unsafe {
+        CreateRestrictedToken(
+            source.raw(),
+            DISABLE_MAX_PRIVILEGE,
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+            2,
+            restricting.as_ptr(),
+            &raw mut restricted,
+        )
+    };
+    let creation_error = (created == 0).then(io::Error::last_os_error);
+    // SAFETY: both SIDs are the exact LocalAlloc allocations returned above.
+    unsafe {
+        LocalFree(restricted_code);
+        LocalFree(world);
+    }
+    if let Some(error) = creation_error {
+        return Err(error.to_string());
+    }
+    OwnedHandle::new(restricted)
+}
+
 pub fn write_restricted_current_primary() -> Result<OwnedHandle, String> {
     let source = current_process_token_with_access(CALLER_PRIMARY_LAUNCH_ACCESS)?;
     write_restricted_primary_from_source(source.raw())

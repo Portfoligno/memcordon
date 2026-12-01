@@ -762,7 +762,10 @@ mod tests {
             integrity_rid: 8192,
             elevated: false,
             restricting_sids: if restricted {
-                vec![vec![1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0]]
+                crate::windows_consumer_readiness::fixture_default_dacl::RESTRICTED_FIXTURE_RESTRICTING_SIDS
+                    .iter()
+                    .map(|sid| sid.to_vec())
+                    .collect()
             } else {
                 Vec::new()
             },

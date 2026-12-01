@@ -469,8 +469,11 @@ impl TargetKernelObjectPolicyV1 {
         }
         let launcher = service_sid(memcordon_core::WINDOWS_LAUNCHER_SERVICE_NAME)?;
         let broker = service_sid(memcordon_core::WINDOWS_SESSION_BROKER_SERVICE_NAME)?;
+        // Token restricting SIDs are evidence; World is never a private ACE.
+        let private_restricting_sids =
+            memcordon_core::windows_private_acl_restricting_trustees(restricting_sids)?;
         let mut target_trustees = BTreeSet::from([target.target_logon_sid.clone()]);
-        target_trustees.extend(restricting_sids.iter().cloned());
+        target_trustees.extend(private_restricting_sids.iter().cloned());
 
         let mut process_sddl =
             format!("O:SYD:P(A;;GA;;;SY)(A;;GA;;;{launcher})(A;;0x00101040;;;{broker})");
@@ -488,7 +491,7 @@ impl TargetKernelObjectPolicyV1 {
             thread_policy_sha256: super::record::digest(thread_sddl.as_bytes()),
             process_sddl,
             thread_sddl,
-            restricting_trustee_count: restricting_sids.len(),
+            restricting_trustee_count: private_restricting_sids.len(),
         })
     }
 
@@ -722,6 +725,8 @@ impl std::error::Error for TargetUserObjectPolicyError {}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TargetUserObjectPolicy {
     pub restriction: TargetRestrictionSemantics,
+    /// Exact restricting SIDs except World; the only ones granted by `sddl`.
+    private_acl_restricting_sids: Vec<String>,
     role: TargetUserObjectPolicyRoleV1,
     target_logon_sid: String,
     target_integrity_sid: String,
@@ -826,8 +831,27 @@ impl TargetUserObjectPolicy {
                     detail,
                 )
             })?;
+        let private_acl_restricting_sids = match &restriction {
+            TargetRestrictionSemantics::Unrestricted => Vec::new(),
+            TargetRestrictionSemantics::Restricted { restricting_sids }
+            | TargetRestrictionSemantics::WriteRestricted { restricting_sids } => {
+                memcordon_core::windows_private_acl_restricting_trustees(restricting_sids).map_err(
+                    |detail| {
+                        TargetUserObjectPolicyError::new(
+                            "private-acl-restricting-trustees",
+                            role,
+                            Some(token_is_restricted),
+                            Some(restricting_sids.len()),
+                            Some(write_restricted),
+                            detail,
+                        )
+                    },
+                )?
+            }
+        };
         Ok(Self {
             restriction,
+            private_acl_restricting_sids,
             role,
             target_logon_sid,
             target_integrity_sid: snapshot_before.behavior.envelope.integrity_level,
@@ -847,13 +871,7 @@ impl TargetUserObjectPolicy {
         ) {
             trustees.insert("S-1-5-33".to_owned());
         }
-        match &self.restriction {
-            TargetRestrictionSemantics::Unrestricted => {}
-            TargetRestrictionSemantics::Restricted { restricting_sids }
-            | TargetRestrictionSemantics::WriteRestricted { restricting_sids } => {
-                trustees.extend(restricting_sids.iter().cloned());
-            }
-        }
+        trustees.extend(self.private_acl_restricting_sids.iter().cloned());
         let mut sddl = "O:SYG:SYD:P".to_owned();
         for trustee in trustees {
             sddl.push_str(&format!("(A;;0x{access:08x};;;{trustee})"));
@@ -906,7 +924,9 @@ pub fn target_desktop_bootstrap_pipe_sddl(
     let launcher = service_sid(memcordon_core::WINDOWS_LAUNCHER_SERVICE_NAME)?;
     let full_access = BTreeSet::from(["SY".to_owned(), launcher]);
     let mut client_access = BTreeSet::from([envelope.user_sid]);
-    client_access.extend(super::token::token_restricting_sids(target_token)?);
+    client_access.extend(memcordon_core::windows_private_acl_restricting_trustees(
+        &super::token::token_restricting_sids(target_token)?,
+    )?);
     for trustee in &full_access {
         client_access.remove(trustee);
     }

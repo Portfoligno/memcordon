@@ -193,7 +193,8 @@ pub(in crate::consumer_readiness_windows) fn execute(
     let token_bytes = native::token_observation()?;
     let token: TokenObservation = serde_json::from_slice(&token_bytes).map_err(io::Error::other)?;
     if !token.restricted
-        || token.restricting_sids != vec![vec![1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0]]
+        || token.restricting_sids
+            != crate::consumer_readiness_windows::fixture_default_dacl::RESTRICTED_FIXTURE_RESTRICTING_SIDS
         || sha256(&serde_json::to_vec(&token).map_err(io::Error::other)?) != expected_token
     {
         return Err(io::Error::other(

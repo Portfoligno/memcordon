@@ -249,3 +249,23 @@ fn reduced_user_conflicts_and_malformed_principals_refuse() {
         ErrorKind::InvalidInput
     );
 }
+
+#[test]
+fn restricted_fixture_profile_is_exact_sorted_world_and_rc_and_dacl_never_grants_world() {
+    let world = sid([0, 0, 0, 0, 0, 1], &[0]);
+    assert_eq!(world, fixture::WORLD_SID);
+    assert_eq!(
+        fixture::RESTRICTED_FIXTURE_RESTRICTING_SIDS,
+        [fixture::WORLD_SID, fixture::RESTRICTED_CODE_SID]
+    );
+    assert!(fixture::RESTRICTED_FIXTURE_RESTRICTING_SIDS.is_sorted());
+    // The default-DACL plan appends only RC: World is never granted.
+    let planned = fixture::plan(Some(&ordinary_sample())).unwrap();
+    let delta = &planned[ordinary_sample().len()..];
+    assert_eq!(delta, ace(0, 0, GENERIC_ALL, fixture::RESTRICTED_CODE_SID));
+    assert!(
+        !planned
+            .windows(fixture::WORLD_SID.len())
+            .any(|window| window == fixture::WORLD_SID)
+    );
+}

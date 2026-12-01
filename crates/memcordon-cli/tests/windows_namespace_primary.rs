@@ -910,24 +910,29 @@ fn fresh_restricted_primary_namespace_access_is_observed_without_inherited_gate_
             memcordon_windows_launch_core::query_token_envelope(primary.as_raw_handle())
                 .map_err(io::Error::other)?;
         let parent_acl_before = default_acl_sha256(primary.as_raw_handle())?;
-        let mut rc = vec![
-            0usize;
-            fixture_default_dacl::RESTRICTED_CODE_SID
-                .len()
-                .div_ceil(size_of::<usize>())
-        ];
-        // SAFETY: aligned storage covers the complete canonical restricted-code SID.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                fixture_default_dacl::RESTRICTED_CODE_SID.as_ptr(),
-                rc.as_mut_ptr().cast(),
-                fixture_default_dacl::RESTRICTED_CODE_SID.len(),
-            )
-        };
-        let restricting = SID_AND_ATTRIBUTES {
-            Sid: rc.as_mut_ptr().cast(),
-            Attributes: 0,
-        };
+        let mut sid_storage: Vec<Vec<usize>> =
+            fixture_default_dacl::RESTRICTED_FIXTURE_RESTRICTING_SIDS
+                .iter()
+                .map(|sid| {
+                    let mut storage = vec![0usize; sid.len().div_ceil(size_of::<usize>())];
+                    // SAFETY: aligned storage covers the complete canonical SID.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            sid.as_ptr(),
+                            storage.as_mut_ptr().cast::<u8>(),
+                            sid.len(),
+                        )
+                    };
+                    storage
+                })
+                .collect();
+        let restricting: Vec<SID_AND_ATTRIBUTES> = sid_storage
+            .iter_mut()
+            .map(|storage| SID_AND_ATTRIBUTES {
+                Sid: storage.as_mut_ptr().cast(),
+                Attributes: 0,
+            })
+            .collect();
         let mut restricted = std::ptr::null_mut();
         // SAFETY: same installed fixture restriction recipe; source token never adjusted.
         if unsafe {
@@ -938,8 +943,8 @@ fn fresh_restricted_primary_namespace_access_is_observed_without_inherited_gate_
                 std::ptr::null(),
                 0,
                 std::ptr::null(),
-                1,
-                &restricting,
+                restricting.len() as u32,
+                restricting.as_ptr(),
                 &mut restricted,
             )
         } == 0

@@ -645,7 +645,7 @@ pub(super) fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<i
         plan.restricted,
         vec![image, cli_image, actual_image],
         work,
-        |restricted| super::native::select_frontend_caller(restricted, false),
+        super::native::select_frontend_caller,
     )?;
     let selected_token = caller.token_hash(work)?;
     let sentinel = OpenOptions::new()
