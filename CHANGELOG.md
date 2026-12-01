@@ -2,7 +2,7 @@
 
 All notable user-visible changes to MemCordon are documented here.
 
-## Unreleased
+## 0.5.8-rc.18 - 2026-12-01
 
 ### Added
 
