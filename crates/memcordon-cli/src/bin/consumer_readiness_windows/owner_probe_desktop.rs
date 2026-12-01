@@ -35,10 +35,14 @@ fn with_security<T>(
     access: u32,
     create: impl FnOnce(&SECURITY_ATTRIBUTES) -> io::Result<T>,
 ) -> io::Result<T> {
-    let sddl: Vec<_> = format!("D:P(A;;{access:#x};;;{sid})(A;;{access:#x};;;RC)")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    // The caller and RC cover the target token's two access passes. Give
+    // LocalSystem its own grant for subsystem opens under a system token,
+    // using the same private USER-object masks as the target desktop policy.
+    let sddl: Vec<_> =
+        format!("D:P(A;;{access:#x};;;{sid})(A;;{access:#x};;;RC)(A;;{access:#x};;;SY)")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
     let mut source = LocalDescriptor(ptr::null_mut());
     // SAFETY: NUL-terminated SDDL and writable allocation output.
     if unsafe {

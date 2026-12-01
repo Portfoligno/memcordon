@@ -43,10 +43,13 @@ fn detached_restricted_frontend_preserves_child_exit_status_and_diagnostic() {
         .and_then(|line| line.split_once(' '))
         .unwrap_or_else(|| panic!("unexpected child status stream {stderr:?}"));
     assert!(pid.parse::<u32>().unwrap() > 0);
-    assert_eq!(
-        fields.trim_end_matches(['\r', '\n']),
-        "exit-code=37 exit-code-hex=0x00000025 restricted=true system-environment=false detached-owner-probe=true"
-    );
+    let station_nonce = fields
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("exit-code=37 exit-code-hex=0x00000025 restricted=true system-environment=false detached-owner-probe=true requested-desktop=MemCordonOwnerProbe-")
+        .and_then(|binding| binding.strip_suffix("\\Probe"))
+        .unwrap_or_else(|| panic!("unexpected child status fields {fields:?}"));
+    assert_eq!(station_nonce.len(), 32);
+    assert!(station_nonce.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_eq!(stderr.lines().count(), 1);
 }
 

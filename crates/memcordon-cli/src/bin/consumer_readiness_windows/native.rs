@@ -1287,15 +1287,19 @@ fn launch_frontend(
             // Fixed native scalar fields bound this diagnostic independently of
             // image paths or argv. A failed diagnostic write must not replace
             // the original held child's exit status.
-            let _ = if detached_owner_probe {
+            let _ = if let Some(desktop) = &desktop {
+                let binding = String::from_utf16_lossy(
+                    &desktop.startup_name[..desktop.startup_name.len() - 1],
+                );
                 writeln!(
                     io::stderr().lock(),
-                    "native-frontend phase=inner-child-exited child-pid={} exit-code={} exit-code-hex=0x{:08x} restricted={} system-environment={} detached-owner-probe=true",
+                    "native-frontend phase=inner-child-exited child-pid={} exit-code={} exit-code-hex=0x{:08x} restricted={} system-environment={} detached-owner-probe=true requested-desktop={}",
                     process.dwProcessId,
                     code,
                     code,
                     restrict,
                     system_environment,
+                    binding,
                 )
             } else {
                 writeln!(
