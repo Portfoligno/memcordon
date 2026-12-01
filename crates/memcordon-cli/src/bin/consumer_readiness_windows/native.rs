@@ -842,7 +842,7 @@ fn process_parent_and_liveness(handle: HANDLE, pid: u32) -> io::Result<(u32, boo
     }
 }
 
-fn frontend_os_error(operation: &'static str) -> io::Error {
+pub(super) fn frontend_os_error(operation: &'static str) -> io::Error {
     let cause = io::Error::last_os_error();
     io::Error::new(
         cause.kind(),
@@ -1110,6 +1110,9 @@ fn launch_frontend(
         return Err(frontend_os_error("InitializeProcThreadAttributeList"));
     }
     let operation = (|| -> io::Result<i32> {
+        let mut desktop = detached_owner_probe
+            .then(|| super::owner_probe_desktop::Desktop::create(restricted_owned.as_raw_handle()))
+            .transpose()?;
         // SAFETY: explicit borrowed standard-handle list lives through creation.
         if unsafe {
             UpdateProcThreadAttribute(
@@ -1128,12 +1131,8 @@ fn launch_frontend(
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        let mut automatic_desktop = [0_u16];
-        // Console detachment does not select the window station or desktop.
-        // Ask Windows to resolve those objects for the restricted caller
-        // instead of inheriting the launcher’s desktop through a null pointer.
-        if detached_owner_probe {
-            startup.StartupInfo.lpDesktop = automatic_desktop.as_mut_ptr();
+        if let Some(desktop) = &mut desktop {
+            startup.StartupInfo.lpDesktop = desktop.startup_name.as_mut_ptr();
         }
         startup.StartupInfo.hStdInput = handles[0];
         startup.StartupInfo.hStdOutput = handles[1];

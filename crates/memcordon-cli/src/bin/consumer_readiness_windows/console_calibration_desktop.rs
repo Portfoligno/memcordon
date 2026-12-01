@@ -5,7 +5,7 @@ use super::descriptor::gate_precondition::sha256;
 // startup never acquires eager USER32 imports from this calibration.
 #[path = "../memcordon-sealed-agent/windows/user_api.rs"]
 #[allow(dead_code, reason = "only the disposable desktop APIs are used here")]
-mod user_api;
+pub(super) mod user_api;
 use std::{
     io,
     mem::size_of_val,

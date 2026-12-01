@@ -40,6 +40,7 @@ mod native_gate_precondition;
 mod operation_context;
 mod original_listener_result;
 mod own_thread_deadline_self_check;
+mod owner_probe_desktop;
 mod peer_retirement;
 mod peer_stdout;
 mod provider_input_probes;
@@ -1508,6 +1509,15 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<i32> {
                 return Err(io::Error::other("extra token snapshot arguments"));
             }
             io::stdout().write_all(&native::token_observation()?)?;
+            return Ok(0);
+        }
+        Some("owner-probe-desktop-snapshot") => {
+            if args.next().is_some() {
+                return Err(io::Error::other(
+                    "extra owner probe desktop snapshot arguments",
+                ));
+            }
+            io::stdout().write_all(&owner_probe_desktop::snapshot()?)?;
             return Ok(0);
         }
         Some("reduced-compiler-console-calibration") => {
