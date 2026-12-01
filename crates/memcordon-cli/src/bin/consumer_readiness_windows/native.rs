@@ -1358,6 +1358,7 @@ fn launch_frontend(
                         Path::new(&executable),
                         &name,
                         launch_token,
+                        &primary_owned,
                         environment,
                         &startup,
                         creation_flags,

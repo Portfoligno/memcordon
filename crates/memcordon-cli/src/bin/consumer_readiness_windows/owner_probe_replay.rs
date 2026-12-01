@@ -14,6 +14,10 @@ use windows_sys::Win32::{
         EXCEPTION_BREAKPOINT, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
         WAIT_TIMEOUT,
     },
+    Security::{
+        CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES,
+        WELL_KNOWN_SID_TYPE, WinRestrictedCodeSid, WinWorldSid,
+    },
     System::{
         Diagnostics::Debug::{
             CREATE_PROCESS_DEBUG_EVENT, CREATE_THREAD_DEBUG_EVENT, ContinueDebugEvent, DEBUG_EVENT,
@@ -24,16 +28,19 @@ use windows_sys::Win32::{
         },
         ProcessStatus::K32GetMappedFileNameW,
         Threading::{
-            DEBUG_ONLY_THIS_PROCESS, DETACHED_PROCESS, GetExitCodeProcess, PROCESS_INFORMATION,
-            ResumeThread, STARTUPINFOEXW, TerminateProcess, WaitForSingleObject,
+            DEBUG_ONLY_THIS_PROCESS, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+            PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+            TerminateProcess, WaitForSingleObject,
         },
     },
 };
 
 const EVENT_LIMIT: usize = 256;
-const TRACE_LIMIT: Duration = Duration::from_secs(5);
-const ABLATION_LIMIT_MS: u32 = 1_000;
-const CLEANUP_LIMIT_MS: u32 = 1_000;
+// All timed waits share this budget. Synchronous native calls can overrun it.
+const REPLAY_LIMIT: Duration = Duration::from_millis(4_500);
+const TRACE_LIMIT: Duration = Duration::from_millis(1_200);
+const COMPARISON_LIMIT: Duration = Duration::from_millis(650);
+const RETIREMENT_RESERVE: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy)]
 struct Launch<'a> {
@@ -42,6 +49,7 @@ struct Launch<'a> {
     environment: Option<&'a [u16]>,
     startup: &'a STARTUPINFOEXW,
     flags: u32,
+    inherit_handles: bool,
 }
 
 // SAFETY: the caller keeps the startup pointers and referenced process-wide
@@ -55,10 +63,13 @@ pub(super) unsafe fn replay(
     path: &Path,
     image: &[u16],
     token: &OwnedHandle,
+    primary: &OwnedHandle,
     environment: Option<&[u16]>,
     startup: &STARTUPINFOEXW,
     flags: u32,
 ) {
+    let start = Instant::now();
+    let deadline = start + REPLAY_LIMIT;
     let mut trace = String::from(
         "native-frontend owner-probe-replay scope=debugged-startup-only original-exit=0xc0000142 \
          debugger-may-change-startup=true dll-initialization-attribution=limited \
@@ -75,13 +86,14 @@ pub(super) unsafe fn replay(
     }) {
         trace.push_str("native-frontend owner-probe-replay stop=image-is-not-running-fixture\n");
     } else {
-        let cutoff = Instant::now() + TRACE_LIMIT;
+        let cutoff = start + TRACE_LIMIT;
         let launch = Launch {
             image,
             token,
             environment,
             startup,
             flags,
+            inherit_handles: true,
         };
         // The dedicated creator is also the debugger. Exiting it retains the
         // system's default kill-on-debugger-thread-exit fallback.
@@ -98,13 +110,13 @@ pub(super) unsafe fn replay(
             Ok((events, process)) => {
                 trace.push_str(&events);
                 if let Some(process) = process {
+                    let cutoff = (Instant::now() + RETIREMENT_RESERVE).min(deadline);
                     // SAFETY: this is the creation handle retained across
                     // debugger thread exit.
                     let wait = unsafe {
                         WaitForSingleObject(process.as_raw_handle(), remaining_ms(cutoff))
                     };
-                    let retired = wait == WAIT_OBJECT_0
-                        || (wait == WAIT_TIMEOUT && retire(&process, &mut trace, ""));
+                    let retired = wait == WAIT_OBJECT_0 || retire(&process, cutoff, &mut trace, "");
                     let _ = writeln!(
                         trace,
                         "native-frontend owner-probe-replay retirement-observed={retired}"
@@ -122,7 +134,7 @@ pub(super) unsafe fn replay(
                 false
             }
         };
-        launch.compare(retired, &mut trace);
+        launch.compare(primary, retired, deadline, &mut trace);
     }
     let _ = io::stderr().lock().write_all(trace.as_bytes());
 }
@@ -143,7 +155,7 @@ impl Launch<'_> {
                 command.as_mut_ptr(),
                 ptr::null(),
                 ptr::null(),
-                1,
+                i32::from(self.inherit_handles),
                 self.flags,
                 self.environment
                     .map_or(ptr::null(), |block| block.as_ptr().cast()),
@@ -210,64 +222,99 @@ impl Launch<'_> {
         (trace, Some(process))
     }
 
-    fn compare(self, mut retired: bool, trace: &mut String) {
+    fn compare(
+        self,
+        primary: &OwnedHandle,
+        mut retired: bool,
+        deadline: Instant,
+        trace: &mut String,
+    ) {
         let mut startup = *self.startup;
-        startup.StartupInfo.lpDesktop = ptr::null_mut();
-        for (name, launch) in [
+        startup.lpAttributeList = ptr::null_mut();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOW>() as u32;
+        startup.StartupInfo.dwFlags &= !STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = ptr::null_mut();
+        startup.StartupInfo.hStdOutput = ptr::null_mut();
+        startup.StartupInfo.hStdError = ptr::null_mut();
+
+        enum Variant {
+            Primary,
+            Unprepared(&'static [WELL_KNOWN_SID_TYPE]),
+            NoHandleList,
+        }
+        for (name, variant) in [
+            ("primary-token", Variant::Primary),
             (
-                "no-detached-desktop",
-                Launch {
-                    startup: &startup,
-                    ..self
-                },
+                "restricted-without-prepared-default-dacl",
+                Variant::Unprepared(&[WinRestrictedCodeSid]),
             ),
+            ("no-handle-list", Variant::NoHandleList),
+            // Compare with the unprepared RC-only token, so World is the
+            // only change between those two launches.
             (
-                "no-detached-process",
-                Launch {
-                    flags: self.flags & !DETACHED_PROCESS,
-                    ..self
-                },
+                "restricted-with-world-sid baseline=restricted-without-prepared-default-dacl",
+                Variant::Unprepared(&[WinRestrictedCodeSid, WinWorldSid]),
             ),
         ] {
             let prefix = format!(" ablation={name}");
-            if !retired {
-                let _ = writeln!(
-                    trace,
-                    "native-frontend owner-probe-replay{prefix} status=skipped reason=prior-retirement-unconfirmed"
-                );
+            let cutoff = deadline - RETIREMENT_RESERVE;
+            let skip = if !retired {
+                Some("prior-retirement-unconfirmed")
+            } else if remaining_ms(cutoff) == 0 {
+                Some("deadline")
             } else {
-                retired = launch.run_comparison(&prefix, trace);
-            }
-        }
-        let prefix = " ablation=fixture-environment";
-        if !retired {
-            let _ = writeln!(
-                trace,
-                "native-frontend owner-probe-replay{prefix} status=skipped reason=prior-retirement-unconfirmed"
-            );
-            return;
-        }
-        let block = super::super::fixture_environment::entries().and_then(|entries| {
-            memcordon_core::encode_windows_environment_block(&entries).map_err(io::Error::other)
-        });
-        match block {
-            Ok(block) => {
-                Launch {
-                    environment: Some(&block),
-                    ..self
-                }
-                .run_comparison(prefix, trace);
-            }
-            Err(error) => {
+                None
+            };
+            if let Some(reason) = skip {
                 let _ = writeln!(
                     trace,
-                    "native-frontend owner-probe-replay{prefix} status=skipped reason=fixture-environment-error error={error:?}"
+                    "native-frontend owner-probe-replay{prefix} status=skipped reason={reason}"
                 );
+                continue;
             }
+            let derived;
+            let launch = match variant {
+                Variant::Primary => Launch {
+                    token: primary,
+                    ..self
+                },
+                Variant::NoHandleList => Launch {
+                    startup: &startup,
+                    flags: self.flags & !EXTENDED_STARTUPINFO_PRESENT,
+                    inherit_handles: false,
+                    ..self
+                },
+                Variant::Unprepared(sids) => {
+                    derived = match unprepared_token(primary, sids) {
+                        Ok(token) => token,
+                        Err(error) => {
+                            let _ = writeln!(
+                                trace,
+                                "native-frontend owner-probe-replay{prefix} status=token-error error={error:?}"
+                            );
+                            continue;
+                        }
+                    };
+                    Launch {
+                        token: &derived,
+                        ..self
+                    }
+                }
+            };
+            retired = launch.run_comparison(&prefix, deadline, trace);
         }
     }
 
-    fn run_comparison(self, prefix: &str, trace: &mut String) -> bool {
+    fn run_comparison(self, prefix: &str, deadline: Instant, trace: &mut String) -> bool {
+        let start = Instant::now();
+        let cutoff = (start + COMPARISON_LIMIT).min(deadline - RETIREMENT_RESERVE);
+        if remaining_ms(cutoff) == 0 {
+            let _ = writeln!(
+                trace,
+                "native-frontend owner-probe-replay{prefix} status=skipped reason=deadline"
+            );
+            return true;
+        }
         let (_, process, thread) = match self.create() {
             Ok(child) => child,
             Err(error) => {
@@ -278,19 +325,23 @@ impl Launch<'_> {
                 return true;
             }
         };
-        let result = resume(&thread).and_then(|()| {
-            // SAFETY: wait and query use the exact process handle from creation.
-            unsafe {
-                match WaitForSingleObject(process.as_raw_handle(), ABLATION_LIMIT_MS) {
-                    WAIT_OBJECT_0 => exit_code(&process).map(Some),
-                    WAIT_TIMEOUT => Ok(None),
-                    WAIT_FAILED => Err(super::frontend_os_error("owner probe ablation wait")),
-                    wait => Err(io::Error::other(format!(
-                        "unexpected process wait result {wait}"
-                    ))),
+        let result = if remaining_ms(cutoff) == 0 {
+            Ok(None)
+        } else {
+            resume(&thread).and_then(|()| {
+                // SAFETY: wait and query use the exact process handle from creation.
+                unsafe {
+                    match WaitForSingleObject(process.as_raw_handle(), remaining_ms(cutoff)) {
+                        WAIT_OBJECT_0 => exit_code(&process).map(Some),
+                        WAIT_TIMEOUT => Ok(None),
+                        WAIT_FAILED => Err(super::frontend_os_error("owner probe ablation wait")),
+                        wait => Err(io::Error::other(format!(
+                            "unexpected process wait result {wait}"
+                        ))),
+                    }
                 }
-            }
-        });
+            })
+        };
         match result {
             Ok(Some(code)) => {
                 let _ = writeln!(
@@ -312,7 +363,8 @@ impl Launch<'_> {
                 );
             }
         }
-        let retired = retire(&process, trace, prefix);
+        let retirement_cutoff = (Instant::now() + RETIREMENT_RESERVE).min(deadline);
+        let retired = retire(&process, retirement_cutoff, trace, prefix);
         let _ = writeln!(
             trace,
             "native-frontend owner-probe-replay{prefix} retirement-observed={retired}"
@@ -337,6 +389,56 @@ impl Launch<'_> {
     }
 }
 
+fn unprepared_token(
+    primary: &OwnedHandle,
+    kinds: &[WELL_KNOWN_SID_TYPE],
+) -> io::Result<OwnedHandle> {
+    let mut storage = [[0u32; 17]; 2];
+    let mut sids = [SID_AND_ATTRIBUTES::default(); 2];
+    for ((buffer, sid), &kind) in storage.iter_mut().zip(&mut sids).zip(kinds) {
+        let mut bytes = size_of_val(buffer) as u32;
+        // SAFETY: each well-known SID has a live, aligned maximum-sized buffer.
+        if unsafe {
+            CreateWellKnownSid(
+                kind,
+                ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        } == 0
+        {
+            return Err(super::frontend_os_error(
+                "owner probe replay CreateWellKnownSid",
+            ));
+        }
+        sid.Sid = buffer.as_mut_ptr().cast();
+    }
+    let sids = &sids[..kinds.len()];
+    let mut restricted = ptr::null_mut();
+    // SAFETY: the source handle and initialized SID buffers live through the
+    // synchronous call. No default-DACL preparation is applied to the result.
+    if unsafe {
+        CreateRestrictedToken(
+            primary.as_raw_handle(),
+            DISABLE_MAX_PRIVILEGE,
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+            sids.len() as u32,
+            sids.as_ptr(),
+            &mut restricted,
+        )
+    } == 0
+    {
+        return Err(super::frontend_os_error(
+            "owner probe replay CreateRestrictedToken",
+        ));
+    }
+    // SAFETY: successful creation transfers the new token handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(restricted) })
+}
+
 fn exit_code(process: &OwnedHandle) -> io::Result<u32> {
     let mut code = 0;
     // SAFETY: the held process has signaled and the output is writable.
@@ -348,7 +450,7 @@ fn exit_code(process: &OwnedHandle) -> io::Result<u32> {
     Ok(code)
 }
 
-fn retire(process: &OwnedHandle, trace: &mut String, prefix: &str) -> bool {
+fn retire(process: &OwnedHandle, cutoff: Instant, trace: &mut String, prefix: &str) -> bool {
     let handle = process.as_raw_handle();
     // SAFETY: the creation handle is held across termination and the wait.
     unsafe {
@@ -365,7 +467,7 @@ fn retire(process: &OwnedHandle, trace: &mut String, prefix: &str) -> bool {
                 "native-frontend owner-probe-replay{prefix} terminate-error={error:?}"
             );
         }
-        WaitForSingleObject(handle, CLEANUP_LIMIT_MS) == WAIT_OBJECT_0
+        WaitForSingleObject(handle, remaining_ms(cutoff)) == WAIT_OBJECT_0
     }
 }
 
