@@ -1,12 +1,8 @@
 #![cfg(all(windows, feature = "test-fixtures"))]
 
-use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
-
-#[path = "../src/bin/consumer_readiness_windows/fixture_environment.rs"]
-mod fixture_environment;
 
 #[test]
 fn detached_restricted_frontend_opens_its_private_desktop_with_the_actual_token() {
@@ -58,16 +54,7 @@ fn fixture_command(fixture: &str) -> Command {
     let mut command = Command::new(fixture);
     command
         .current_dir(Path::new(fixture).parent().unwrap())
-        .env_clear()
         .stdin(Stdio::null());
-    for entry in fixture_environment::entries().unwrap() {
-        if entry.name.first() != Some(&u16::from(b'=')) {
-            command.env(
-                std::ffi::OsString::from_wide(&entry.name),
-                std::ffi::OsString::from_wide(&entry.value),
-            );
-        }
-    }
     command
 }
 
