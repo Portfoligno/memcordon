@@ -16,7 +16,7 @@ test-support = ["dep:tempfile", "dep:memcordon-windows-launch-core"]
 
 [dependencies]
 libc.workspace = true
-memcordon-core = { path = "../memcordon-core", version = "=0.5.8-dev" }
+memcordon-core = { path = "../memcordon-core", version = "=0.5.8-rc.31" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -29,7 +29,7 @@ tempfile.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-memcordon-windows-launch-core = { path = "../memcordon-windows-launch-core", version = "=0.5.8-dev", optional = true }
+memcordon-windows-launch-core = { path = "../memcordon-windows-launch-core", version = "=0.5.8-rc.31", optional = true }
 windows-sys = { workspace = true, features = [
     "Wdk_Foundation",
     "Wdk_System_Registry",
