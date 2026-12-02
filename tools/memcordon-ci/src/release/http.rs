@@ -562,6 +562,30 @@ pub fn download_to_file(
     Err(CiError::Message("HTTPS redirect limit exceeded".into()))
 }
 
+pub fn json(response: &Response) -> Result<serde_json::Value> {
+    memcordon_core::canonical_json::reject_duplicate_json_keys(&response.body)
+        .map_err(CiError::Message)?;
+    Ok(serde_json::from_slice(&response.body)?)
+}
+
+pub fn github_url(repository: &str, parts: &[&str]) -> Result<Url> {
+    super::source::validate_repository(repository)?;
+    let mut url = Url::parse("https://api.github.com").expect("constant HTTPS URL");
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| CiError::Message("invalid API base".into()))?;
+        path.push("repos");
+        for component in repository.split('/') {
+            path.push(component);
+        }
+        for part in parts {
+            path.push(part);
+        }
+    }
+    Ok(url)
+}
+
 #[cfg(test)]
 #[path = "../../tests/private/http_streaming.rs"]
 mod streaming_tests;
@@ -612,28 +636,4 @@ mod fixture_connector_tests {
         });
         assert!(matches!(result, Err(ureq::Error::Timeout(_))));
     }
-}
-
-pub fn json(response: &Response) -> Result<serde_json::Value> {
-    memcordon_core::canonical_json::reject_duplicate_json_keys(&response.body)
-        .map_err(CiError::Message)?;
-    Ok(serde_json::from_slice(&response.body)?)
-}
-
-pub fn github_url(repository: &str, parts: &[&str]) -> Result<Url> {
-    super::source::validate_repository(repository)?;
-    let mut url = Url::parse("https://api.github.com").expect("constant HTTPS URL");
-    {
-        let mut path = url
-            .path_segments_mut()
-            .map_err(|_| CiError::Message("invalid API base".into()))?;
-        path.push("repos");
-        for component in repository.split('/') {
-            path.push(component);
-        }
-        for part in parts {
-            path.push(part);
-        }
-    }
-    Ok(url)
 }
