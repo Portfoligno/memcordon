@@ -427,6 +427,17 @@ fn every_managed_asset_lost_reply_is_resolved_by_real_http_without_duplicate_eff
             observed.fault_boundary,
             Some(Boundary::Asset(u32::try_from(ordinal).unwrap()))
         );
+        assert_eq!(
+            observed
+                .requests
+                .iter()
+                .filter(|request| {
+                    request.service == FixtureService::GithubUpload && request.method == "POST"
+                })
+                .count(),
+            bundle.metadata.files.len(),
+            "a lost response must not replay even an upload the fixture would reject"
+        );
         assert_eq!(observed.assets.len(), bundle.metadata.files.len());
         for (position, (record, bytes)) in bundle
             .metadata

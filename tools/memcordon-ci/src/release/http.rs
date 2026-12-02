@@ -3,9 +3,15 @@ use crate::{CiError, Result};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
+};
+use ureq::unversioned::{
+    resolver::DefaultResolver,
+    transport::{
+        ConnectionDetails, Connector, NextTimeout, TcpConnector, time::Instant as UreqInstant,
+    },
 };
 use url::Url;
 
@@ -115,6 +121,82 @@ pub(crate) fn wire_request(
     })
 }
 
+#[derive(Debug)]
+struct FixtureConnector(Instant);
+
+impl Connector for FixtureConnector {
+    type Out = <TcpConnector as Connector>::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails<'_>,
+        _: Option<()>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        if details.uri.scheme_str() != Some("http")
+            || details.addrs.len() != 1
+            || !details.addrs[0].is_ipv4()
+            || !details.addrs[0].ip().is_loopback()
+        {
+            return Err(ureq::Error::ConnectionFailed);
+        }
+        // This connector runs before ureq can send any HTTP bytes. A socket
+        // retry cannot replay a write or hide a fixture's lost response.
+        let tcp = TcpConnector::default();
+        let UreqInstant::Exact(started) = details.now else {
+            return Err(ureq::Error::Timeout(ureq::Timeout::Connect));
+        };
+        let cutoff = started
+            .checked_add(*details.timeout.after)
+            .map_or(self.0, |deadline| self.0.min(deadline));
+        fixture_connect(cutoff, |remaining| {
+            tcp.connect(
+                &ConnectionDetails {
+                    uri: details.uri,
+                    addrs: details.addrs.clone(),
+                    config: details.config,
+                    request_level: details.request_level,
+                    resolver: details.resolver,
+                    now: UreqInstant::now(),
+                    timeout: NextTimeout {
+                        after: remaining.into(),
+                        reason: details.timeout.reason,
+                    },
+                    current_time: details.current_time.clone(),
+                    run_connector: details.run_connector.clone(),
+                },
+                None,
+            )
+        })
+    }
+}
+
+fn fixture_connect<T>(
+    cutoff: Instant,
+    mut open: impl FnMut(Duration) -> std::result::Result<T, ureq::Error>,
+) -> std::result::Result<T, ureq::Error> {
+    // ureq's TCP connector floors its single-address timeout at 10 ms.
+    const MINIMUM: Duration = Duration::from_millis(10);
+    const BACKOFF: Duration = Duration::from_millis(10);
+    let remaining = cutoff.saturating_duration_since(Instant::now());
+    if remaining < MINIMUM {
+        return Err(ureq::Error::Timeout(ureq::Timeout::Connect));
+    }
+    let first = open(remaining);
+    if matches!(&first, Err(ureq::Error::Io(error)) if matches!(error.kind(),
+        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset | io::ErrorKind::AddrInUse
+            | io::ErrorKind::AddrNotAvailable | io::ErrorKind::Interrupted))
+        && cutoff.saturating_duration_since(Instant::now()) >= BACKOFF + MINIMUM
+    {
+        std::thread::sleep(BACKOFF);
+        let remaining = cutoff.saturating_duration_since(Instant::now());
+        if remaining >= MINIMUM {
+            return open(remaining);
+        }
+    }
+    first
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the shared wire boundary binds request, deadline, admission, proxy policy and caller-owned sink"
@@ -139,12 +221,15 @@ pub(crate) fn wire_request_to(
         .max_redirects_will_error(false)
         .timeout_global(Some(remaining))
         .timeout_connect(Some(remaining.min(Duration::from_secs(30))));
-    let configuration = if disable_proxy {
-        configuration.proxy(None)
+    let agent: ureq::Agent = if disable_proxy {
+        ureq::Agent::with_parts(
+            configuration.proxy(None).build(),
+            FixtureConnector(deadline),
+            DefaultResolver::default(),
+        )
     } else {
-        configuration
+        configuration.build().into()
     };
-    let agent: ureq::Agent = configuration.build().into();
     let mut request = ureq::http::Request::builder()
         .method(method)
         .uri(url.as_str());
@@ -155,9 +240,24 @@ pub(crate) fn wire_request_to(
         .body(body)
         .map_err(|_| CiError::Message("invalid HTTPS request fields".into()))?;
     // Never include underlying HTTP errors: those may contain a URL or authorization data.
-    let mut response = agent
-        .run(request)
-        .map_err(|_| CiError::Message("HTTPS transport failed or timed out".into()))?;
+    let mut response = agent.run(request).map_err(|error| {
+        let detail = if disable_proxy {
+            match error {
+                ureq::Error::Io(error) => format!(
+                    "fixture HTTP transport I/O failed: kind={:?}, os-code={:?}",
+                    error.kind(),
+                    error.raw_os_error()
+                ),
+                ureq::Error::Timeout(phase) => {
+                    format!("fixture HTTP transport timed out: phase={phase:?}")
+                }
+                _ => "fixture HTTP transport failed before response headers".into(),
+            }
+        } else {
+            "HTTPS transport failed or timed out".into()
+        };
+        CiError::Message(detail)
+    })?;
     let status = response.status().as_u16();
     let mut observed = BTreeMap::new();
     for name in [
@@ -465,6 +565,54 @@ pub fn download_to_file(
 #[cfg(test)]
 #[path = "../../tests/private/http_streaming.rs"]
 mod streaming_tests;
+
+#[cfg(test)]
+mod fixture_connector_tests {
+    use super::*;
+
+    #[test]
+    fn fixture_connection_retries_a_transient_error_once_with_less_time() {
+        let mut budgets = Vec::new();
+        let result = fixture_connect(Instant::now() + Duration::from_secs(5), |remaining| {
+            budgets.push(remaining);
+            if budgets.len() == 1 {
+                Err(io::Error::from(io::ErrorKind::ConnectionReset).into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(budgets.len(), 2);
+        assert!(budgets[1] < budgets[0]);
+
+        let mut attempts = 0;
+        let result = fixture_connect(Instant::now() + Duration::from_secs(5), |_| {
+            attempts += 1;
+            Err::<(), _>(io::Error::from(io::ErrorKind::ConnectionRefused).into())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn fixture_connection_does_not_retry_permanent_errors_or_timeouts() {
+        for error in [
+            ureq::Error::Timeout(ureq::Timeout::Connect),
+            io::Error::from(io::ErrorKind::PermissionDenied).into(),
+        ] {
+            let mut first = Some(error);
+            let result = fixture_connect(Instant::now() + Duration::from_secs(5), |_| {
+                Err::<(), _>(first.take().expect("only one connection attempt"))
+            });
+            assert!(result.is_err());
+            assert!(first.is_none());
+        }
+        let result = fixture_connect::<()>(Instant::now(), |_| {
+            panic!("expired connection must not start");
+        });
+        assert!(matches!(result, Err(ureq::Error::Timeout(_))));
+    }
+}
 
 pub fn json(response: &Response) -> Result<serde_json::Value> {
     memcordon_core::canonical_json::reject_duplicate_json_keys(&response.body)

@@ -44,6 +44,7 @@ struct Shared {
     active_reads: AtomicU32,
     active_writes: AtomicU32,
     active_connections: AtomicU32,
+    peak_connections: AtomicU32,
     next_request: AtomicU64,
     deadline: Instant,
     maximum: u64,
@@ -149,6 +150,7 @@ async fn run(setup: Setup, state: &Path, ready: &Path, maximum: u64, quota: u64)
         active_reads: AtomicU32::new(0),
         active_writes: AtomicU32::new(0),
         active_connections: AtomicU32::new(0),
+        peak_connections: AtomicU32::new(0),
         next_request: AtomicU64::new(0),
         deadline: Instant::now() + Duration::from_millis(expires - now),
         maximum,
@@ -182,11 +184,9 @@ async fn run(setup: Setup, state: &Path, ready: &Path, maximum: u64, quota: u64)
         let accepted = tokio::select! {accepted=listener.accept()=>accepted?,_ = shared.stop.notified()=>break,_ = tokio::time::sleep_until(shared.deadline)=>break};
         let owner = shared.clone();
         let current = owner.active_connections.fetch_add(1, Ordering::SeqCst) + 1;
-        {
-            let mut snapshot = owner.snapshot.lock().await;
-            snapshot.max_active_connections = snapshot.max_active_connections.max(current);
-            save(&owner, &snapshot)?;
-        }
+        // Do not wait on fixture disk I/O or on a handler before admitting
+        // another socket. Publish this high-water mark with the next snapshot.
+        owner.peak_connections.fetch_max(current, Ordering::SeqCst);
         tasks.spawn(async move {
             let connection_owner = owner.clone();
             let service = service_fn(move |request| handle(request, owner.clone()));
@@ -211,7 +211,9 @@ async fn run(setup: Setup, state: &Path, ready: &Path, maximum: u64, quota: u64)
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
-    save(&shared, &*shared.snapshot.lock().await)?;
+    let mut snapshot = shared.snapshot.lock().await;
+    record_peak_connections(&shared, &mut snapshot);
+    save(&shared, &snapshot)?;
     Ok(())
 }
 fn control_line(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
@@ -278,6 +280,11 @@ fn bounded_file(path: &Path, maximum: u64) -> Result<Vec<u8>> {
         return Err(invalid("fixture file byte bound exceeded"));
     }
     Ok(bytes)
+}
+fn record_peak_connections(shared: &Shared, snapshot: &mut Snapshot) {
+    snapshot.max_active_connections = snapshot
+        .max_active_connections
+        .max(shared.peak_connections.load(Ordering::SeqCst));
 }
 fn save(shared: &Shared, snapshot: &Snapshot) -> Result<()> {
     let bytes = serde_json::to_vec(snapshot)?;
@@ -431,6 +438,7 @@ async fn handle_inner(
     };
     {
         let mut snapshot = shared.snapshot.lock().await;
+        record_peak_connections(&shared, &mut snapshot);
         if snapshot.requests.len() < 4096 {
             snapshot.requests.push(RequestObservation {
                 method: method.clone(),
