@@ -74,9 +74,9 @@ anstyle.workspace = true
 anstyle-query.workspace = true
 clap.workspace = true
 libc.workspace = true
-memcordon-core = { path = "../memcordon-core", version = "=0.5.8-rc.31" }
-memcordon-platform = { path = "../memcordon-platform", version = "=0.5.8-rc.31" }
-memcordon-windows-launch-core = { path = "../memcordon-windows-launch-core", version = "=0.5.8-rc.31" }
+memcordon-core = { path = "../memcordon-core", version = "=0.5.9-dev" }
+memcordon-platform = { path = "../memcordon-platform", version = "=0.5.9-dev" }
+memcordon-windows-launch-core = { path = "../memcordon-windows-launch-core", version = "=0.5.9-dev" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

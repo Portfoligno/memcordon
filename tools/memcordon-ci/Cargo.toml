@@ -20,11 +20,11 @@ clap.workspace = true
 flate2.workspace = true
 hex.workspace = true
 libc.workspace = true
-memcordon-core = { path = "../../crates/memcordon-core", version = "=0.5.8-rc.31" }
-memcordon-platform = { path = "../../crates/memcordon-platform", version = "=0.5.8-rc.31", features = ["test-support"] }
-memcordon-testkit = { path = "../../crates/memcordon-testkit", version = "=0.5.8-rc.31" }
-memcordon-windows-launch-core = { path = "../../crates/memcordon-windows-launch-core", version = "=0.5.8-rc.31", features = ["test-support"] }
-memcordon-windows-loader-lab = { path = "../memcordon-windows-loader-lab", version = "=0.5.8-rc.31" }
+memcordon-core = { path = "../../crates/memcordon-core", version = "=0.5.9-dev" }
+memcordon-platform = { path = "../../crates/memcordon-platform", version = "=0.5.9-dev", features = ["test-support"] }
+memcordon-testkit = { path = "../../crates/memcordon-testkit", version = "=0.5.9-dev" }
+memcordon-windows-launch-core = { path = "../../crates/memcordon-windows-launch-core", version = "=0.5.9-dev", features = ["test-support"] }
+memcordon-windows-loader-lab = { path = "../memcordon-windows-loader-lab", version = "=0.5.9-dev" }
 rustix = { version = "1.1.4", features = ["net", "process", "fs", "event", "pipe", "time", "param"] }
 semver.workspace = true
 serde.workspace = true
